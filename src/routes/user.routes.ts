@@ -807,8 +807,20 @@ router.get('/suggested', authMiddleware, async (req: Request, res: Response, nex
         const currentId = req.user!.userId;
         const limitParam = parseInt(req.query.limit as string, 10);
         const limit = Number.isInteger(limitParam) && limitParam > 0 ? Math.min(limitParam, 50) : 20;
+        const refresh = req.query.refresh === 'true' || req.query.refresh === '1';
+        const rawExclude = typeof req.query.excludeIds === 'string' ? req.query.excludeIds : '';
+        const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        const excludeIds = rawExclude
+            .split(',')
+            .map((id) => id.trim())
+            .filter((id) => uuidRegex.test(id))
+            .slice(0, 200);
 
-        const suggestedUsers = await friendRecommendationService.getSuggestedUsers(currentId, limit);
+        const suggestedUsers = await friendRecommendationService.getSuggestedUsers(currentId, {
+            limit,
+            refresh,
+            excludeIds,
+        });
 
         res.json({ users: suggestedUsers });
     } catch (error) {
@@ -1207,6 +1219,9 @@ router.post('/:id/block', authMiddleware, async (req: Request, res: Response, ne
             and(eq(follows.followerId, targetUserId), eq(follows.followingId, blockerId))
         );
 
+        friendRecommendationService.invalidateCache(blockerId);
+        friendRecommendationService.invalidateCache(targetUserId);
+
         res.json({
             success: true,
             message: 'User blocked successfully. Their posts and comments will no longer appear.',
@@ -1245,6 +1260,9 @@ router.delete('/:id/block', authMiddleware, async (req: Request, res: Response, 
                 followingId: targetUserId,
             }).onConflictDoNothing();
         }
+
+        friendRecommendationService.invalidateCache(blockerId);
+        friendRecommendationService.invalidateCache(targetUserId);
 
         res.json({
             success: true,

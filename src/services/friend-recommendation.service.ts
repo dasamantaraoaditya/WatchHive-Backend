@@ -24,16 +24,67 @@ interface CandidateScoring {
     mutualCount: number;
 }
 
+export interface GetSuggestedUsersOptions {
+    limit?: number;
+    refresh?: boolean;
+    excludeIds?: string[];
+}
+
+export interface RankCandidatesOptions {
+    limit: number;
+    refresh: boolean;
+    excludeIds?: Set<string>;
+    randomFn?: () => number;
+}
+
+/**
+ * Rank and select friend candidates, prioritizing unseen users when excludeIds are supplied
+ * and applying controlled score jitter when refreshing so lists rotate cleanly.
+ */
+export function rankAndSelectCandidates(
+    candidates: CandidateScoring[],
+    options: RankCandidatesOptions
+): CandidateScoring[] {
+    const { limit, refresh, excludeIds, randomFn = Math.random } = options;
+    const seenSet = excludeIds ?? new Set<string>();
+
+    const scoreCandidate = (c: CandidateScoring) =>
+        refresh ? c.score + randomFn() * 35 : c.score;
+
+    const unseen: Array<{ candidate: CandidateScoring; rankScore: number }> = [];
+    const seenFallback: Array<{ candidate: CandidateScoring; rankScore: number }> = [];
+
+    for (const candidate of candidates) {
+        const entry = { candidate, rankScore: scoreCandidate(candidate) };
+        if (seenSet.has(candidate.userId)) {
+            seenFallback.push(entry);
+        } else {
+            unseen.push(entry);
+        }
+    }
+
+    unseen.sort((a, b) => b.rankScore - a.rankScore);
+    seenFallback.sort((a, b) => b.rankScore - a.rankScore);
+
+    return [...unseen, ...seenFallback]
+        .slice(0, limit)
+        .map((entry) => entry.candidate);
+}
+
 // In-memory cache for suggested users (60-second TTL)
 const suggestedUsersCache = new Map<string, { data: SuggestedUserResult[]; expiresAt: number }>();
 
 export const friendRecommendationService = {
     /**
-     * Clear cached suggestions for a user (call on follow/unfollow)
+     * Clear cached suggestions for a user (call on follow/unfollow/request/block)
      */
     invalidateCache(userId?: string) {
         if (userId) {
-            suggestedUsersCache.delete(userId);
+            for (const key of suggestedUsersCache.keys()) {
+                if (key === userId || key.startsWith(`${userId}:`)) {
+                    suggestedUsersCache.delete(key);
+                }
+            }
         } else {
             suggestedUsersCache.clear();
         }
@@ -46,11 +97,25 @@ export const friendRecommendationService = {
      * 3. Shared movie/watch taste (users who logged the same movies/shows)
      * 4. Cold-start fallback for new users (top active cinephiles, shared genre preferences)
      */
-    async getSuggestedUsers(currentId: string, limit: number = 20): Promise<SuggestedUserResult[]> {
+    async getSuggestedUsers(
+        currentId: string,
+        limitOrOptions: number | GetSuggestedUsersOptions = 20
+    ): Promise<SuggestedUserResult[]> {
+        const opts: GetSuggestedUsersOptions =
+            typeof limitOrOptions === 'number' ? { limit: limitOrOptions } : limitOrOptions;
+        const limit = opts.limit ?? 20;
+        const refresh = Boolean(opts.refresh);
+        const excludeClientIds = Array.from(
+            new Set((opts.excludeIds ?? []).map((id) => id.trim()).filter(Boolean))
+        ).slice(0, 200);
+        const excludeClientSet = new Set<string>(excludeClientIds);
+
         const cacheKey = `${currentId}:${limit}`;
-        const cached = suggestedUsersCache.get(cacheKey);
-        if (cached && cached.expiresAt > Date.now()) {
-            return cached.data;
+        if (!refresh && excludeClientSet.size === 0) {
+            const cached = suggestedUsersCache.get(cacheKey);
+            if (cached && cached.expiresAt > Date.now()) {
+                return cached.data;
+            }
         }
 
         // Step 1: Collect exclusions, inbound followers, user recent entries, and user preferences in parallel
@@ -195,13 +260,54 @@ export const friendRecommendationService = {
             }
         }
 
-        // Step 5: Cold-Start / New User Fallback (Community Cinephiles & Genre Matches)
-        if (candidateMap.size < limit) {
+        // Step 5: Cold-Start / New User Fallback & Pool Expansion (Community Cinephiles & Genre Matches)
+        const unseenCandidateCount = Array.from(candidateMap.keys()).filter(
+            (id) => !excludeClientSet.has(id)
+        ).length;
+        const poolTarget =
+            refresh || excludeClientSet.size > 0
+                ? Math.max(limit * 3, 50)
+                : limit;
+
+        if (unseenCandidateCount < limit || candidateMap.size < poolTarget) {
             const currentUser = currentUserRows[0];
             const userPrefs = currentUser?.preferences as any;
             const userGenreIds: number[] = Array.isArray(userPrefs?.genreIds) ? userPrefs.genreIds : [];
 
-            // Query top cinephiles by XP (indexed on users_xp_idx) without full-table cross join
+            const addCommunityCandidates = (communityUsers: Array<{ id: string; xp: number | null; level: number | null; preferences: unknown }>) => {
+                for (const u of communityUsers) {
+                    if (candidateMap.has(u.id)) continue;
+
+                    const candidatePrefs = u.preferences as any;
+                    const candidateGenreIds: number[] = Array.isArray(candidatePrefs?.genreIds) ? candidatePrefs.genreIds : [];
+                    const hasGenreOverlap =
+                        userGenreIds.length > 0 &&
+                        candidateGenreIds.some((gId) => userGenreIds.includes(gId));
+
+                    let reason = 'Popular Cinephile';
+                    let score = 10;
+
+                    if (hasGenreOverlap) {
+                        reason = 'Shared genre taste';
+                        score = 25;
+                    } else if ((u.xp || 0) > 100) {
+                        reason = 'Top Reviewer';
+                        score = 18;
+                    } else if ((u.xp || 0) > 20) {
+                        reason = 'Active Cinephile';
+                        score = 15;
+                    }
+
+                    candidateMap.set(u.id, {
+                        userId: u.id,
+                        score,
+                        reason,
+                        mutualCount: 0,
+                    });
+                }
+            };
+
+            const combinedExclude = Array.from(new Set([...excludeArray, ...excludeClientIds]));
             const communityUsers = await db
                 .select({
                     id: users.id,
@@ -210,48 +316,36 @@ export const friendRecommendationService = {
                     preferences: users.preferences,
                 })
                 .from(users)
-                .where(excludeArray.length > 0 ? notInArray(users.id, excludeArray) : undefined)
+                .where(combinedExclude.length > 0 ? notInArray(users.id, combinedExclude) : undefined)
                 .orderBy(desc(users.xp))
-                .limit(limit * 2);
+                .limit(Math.min(poolTarget * 2, 120));
 
-            for (const u of communityUsers) {
-                if (candidateMap.has(u.id)) continue;
+            addCommunityCandidates(communityUsers);
 
-                const candidatePrefs = u.preferences as any;
-                const candidateGenreIds: number[] = Array.isArray(candidatePrefs?.genreIds) ? candidatePrefs.genreIds : [];
-                const hasGenreOverlap =
-                    userGenreIds.length > 0 &&
-                    candidateGenreIds.some((gId) => userGenreIds.includes(gId));
+            // If platform has fewer unseen candidates than `limit`, backfill from remaining eligible users so refresh cycles cleanly
+            if (candidateMap.size < limit && excludeClientIds.length > 0) {
+                const fallbackUsers = await db
+                    .select({
+                        id: users.id,
+                        xp: users.xp,
+                        level: users.level,
+                        preferences: users.preferences,
+                    })
+                    .from(users)
+                    .where(excludeArray.length > 0 ? notInArray(users.id, excludeArray) : undefined)
+                    .orderBy(desc(users.xp))
+                    .limit(Math.min(poolTarget, 100));
 
-                let reason = 'Popular Cinephile';
-                let score = 10;
-
-                if (hasGenreOverlap) {
-                    reason = 'Shared genre taste';
-                    score = 25;
-                } else if ((u.xp || 0) > 100) {
-                    reason = 'Top Reviewer';
-                    score = 18;
-                } else if ((u.xp || 0) > 20) {
-                    reason = 'Active Cinephile';
-                    score = 15;
-                }
-
-                candidateMap.set(u.id, {
-                    userId: u.id,
-                    score,
-                    reason,
-                    mutualCount: 0,
-                });
-
-                if (candidateMap.size >= limit * 2) break;
+                addCommunityCandidates(fallbackUsers);
             }
         }
 
-        // Step 6: Rank candidates and fetch full profile information
-        const sortedCandidates = Array.from(candidateMap.values())
-            .sort((a, b) => b.score - a.score)
-            .slice(0, limit);
+        // Step 6: Rank candidates (prioritizing unseen users and applying refresh jitter) and fetch full profile information
+        const sortedCandidates = rankAndSelectCandidates(Array.from(candidateMap.values()), {
+            limit,
+            refresh,
+            excludeIds: excludeClientSet,
+        });
 
         if (sortedCandidates.length === 0) {
             return [];
@@ -293,8 +387,10 @@ export const friendRecommendationService = {
             });
         }
 
-        // Cache results for 60 seconds
-        suggestedUsersCache.set(cacheKey, { data: results, expiresAt: Date.now() + 60 * 1000 });
+        // Cache default (non-refresh, non-excluded) results for 60 seconds
+        if (!refresh && excludeClientSet.size === 0) {
+            suggestedUsersCache.set(cacheKey, { data: results, expiresAt: Date.now() + 60 * 1000 });
+        }
 
         return results;
     },
