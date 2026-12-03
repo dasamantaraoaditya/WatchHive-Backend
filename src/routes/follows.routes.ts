@@ -117,6 +117,8 @@ router.post('/:userId', authMiddleware, async (req: Request, res: Response): Pro
                 requestId: request.id
             });
 
+            friendRecommendationService.invalidateCache(followerId);
+
             res.status(201).json({ message: 'Follow request sent', status: 'requested' });
         } else {
             // Direct instant follow for public accounts
@@ -188,6 +190,8 @@ router.post('/requests/:requestId/accept', authMiddleware, async (req: Request, 
 
         await db.insert(follows).values({ followerId: request.senderId, followingId: userId }).onConflictDoNothing();
         await db.delete(followRequests).where(eq(followRequests.id, request.id));
+        friendRecommendationService.invalidateCache(request.senderId);
+        friendRecommendationService.invalidateCache(userId);
 
         // Delete recipient's FOLLOW_REQUEST notifications from this sender
         const bNotifications = await db
