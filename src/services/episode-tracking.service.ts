@@ -252,6 +252,7 @@ export class EpisodeTrackingService {
         if (targetEntry) {
             const completionTime = isCompleted ? (targetEntry.completedAt || now) : null;
             const watchTime = isCompleted ? (targetEntry.completedAt || now) : (targetEntry.watchedAt || now);
+            const transitionedToCompleted = Boolean(targetEntry.isWatching && isCompleted);
 
             await db.update(entries)
                 .set({
@@ -262,6 +263,7 @@ export class EpisodeTrackingService {
                     isWatching: !isCompleted && totalWatched > 0,
                     completedAt: completionTime,
                     watchedAt: watchTime,
+                    ...(transitionedToCompleted ? { loggedAt: now } : {}),
                     ...(extra?.rating !== undefined && extra.rating > 0 ? { rating: extra.rating.toString() } : {}),
                     ...(extra?.review !== undefined && extra.review.trim().length > 0 ? { review: extra.review.trim() } : {}),
                     ...(extra?.postToFeed !== undefined ? { postToFeed: extra.postToFeed } : {}),
@@ -279,6 +281,7 @@ export class EpisodeTrackingService {
                 startedAt: now,
                 completedAt: isCompleted ? now : null,
                 watchedAt: isCompleted ? now : null,
+                loggedAt: now,
                 posterPath,
                 backdropPath,
                 currentSeason: latestSeason,

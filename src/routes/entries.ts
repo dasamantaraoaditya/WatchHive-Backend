@@ -74,11 +74,36 @@ async function notifyFollowersOfActivity(params: {
     }
 }
 
+// Normalize media type variants (e.g. 'movie', 'tv', 'series') into canonical enum values
+const sanitizeEntryType = (val: unknown) => {
+    if (typeof val !== 'string') return val;
+    const upper = val.trim().toUpperCase();
+    if (upper === 'TV' || upper === 'TV_SHOW' || upper === 'SERIES') return 'TV_SHOW';
+    if (upper === 'MOVIE' || upper === 'FILM') return 'MOVIE';
+    if (upper === 'EPISODE') return 'EPISODE';
+    return upper;
+};
+
+// Format express-validator errors uniformly for Web & Mobile clients
+const sendValidationErrors = (res: Response, errors: ReturnType<typeof validationResult>) => {
+    const errorList = errors.array();
+    const firstMsg = errorList[0]?.msg || 'Please check the details you entered and try again.';
+    res.status(400).json({
+        error: firstMsg,
+        message: firstMsg,
+        errors: errorList,
+        details: errorList.map((err) => ({
+            field: err.type === 'field' ? err.path : undefined,
+            message: err.msg,
+        })),
+    });
+};
+
 // Validation middleware
 const validateEntry = [
     body('tmdbId').isInt().withMessage('TMDb ID must be an integer'),
     body('title').trim().notEmpty().withMessage('Title is required').isLength({ max: 255 }).withMessage('Title cannot exceed 255 characters'),
-    body('type').isIn(['MOVIE', 'TV_SHOW', 'EPISODE']).withMessage('Invalid entry type'),
+    body('type').customSanitizer(sanitizeEntryType).isIn(['MOVIE', 'TV_SHOW', 'EPISODE']).withMessage('Invalid entry type'),
     body('watchedAt').optional({ nullable: true, checkFalsy: true }).isISO8601().withMessage('Invalid date format'),
     body('rating').optional({ nullable: true }).isFloat({ min: 0, max: 10 }).withMessage('Rating must be between 0 and 10'),
     body('review').optional({ nullable: true }).trim().isLength({ max: 5000 }).withMessage('Review cannot exceed 5000 characters'),
@@ -158,7 +183,7 @@ router.post(
         try {
             const errors = validationResult(req);
             if (!errors.isEmpty()) {
-                res.status(400).json({ errors: errors.array() });
+                sendValidationErrors(res, errors);
                 return;
             }
 
@@ -343,6 +368,14 @@ router.post(
                     const resolvedStartedAt = isStartDateOmitted
                         ? null
                         : (startedAt !== undefined ? resolveValidDate(startedAt, null) : targetExisting.startedAt);
+                    const resolvedCompletedAt = !finalIsWatching
+                        ? (isDateOmitted
+                            ? resolveValidDate(completedAt, null)
+                            : resolveValidDate(completedAt, resolvedWatchedAt || now))
+                        : null;
+                    const resolvedLoggedAt = (targetExisting.isWatching && !finalIsWatching)
+                        ? now
+                        : (targetExisting.loggedAt || now);
                     await db
                         .update(entries)
                         .set({
@@ -355,7 +388,7 @@ router.post(
                             isRewatch: isRewatch !== undefined ? isRewatch : targetExisting.isRewatch,
                             isWatching: finalIsWatching,
                             startedAt: resolvedStartedAt,
-                            completedAt: !finalIsWatching ? resolveValidDate(completedAt, now) : null,
+                            completedAt: resolvedCompletedAt,
                             watchLocation: watchLocation !== undefined ? (watchLocation || null) : targetExisting.watchLocation,
                             suggestedByUserId: finalSuggestedByUserId || targetExisting.suggestedByUserId,
                             posterPath: posterPath || tmdbPoster || targetExisting.posterPath,
@@ -364,6 +397,7 @@ router.post(
                             currentSeason: resolvedCurrentSeason !== null ? resolvedCurrentSeason : targetExisting.currentSeason,
                             seasons: resolvedSeasons !== null ? resolvedSeasons : targetExisting.seasons,
                             currentEpisode: resolvedCurrentEpisode !== null ? resolvedCurrentEpisode : targetExisting.currentEpisode,
+                            loggedAt: resolvedLoggedAt,
                             updatedAt: now,
                         })
                         .where(eq(entries.id, targetExisting.id));
@@ -389,6 +423,11 @@ router.post(
                 const resolvedStartedAt = isStartDateOmitted
                     ? null
                     : (startedAt !== undefined ? resolveValidDate(startedAt, null) : (isWatching ? now : null));
+                const resolvedCompletedAt = !isWatching
+                    ? (isDateOmitted
+                        ? resolveValidDate(completedAt, null)
+                        : resolveValidDate(completedAt, resolvedWatchedAt || now))
+                    : (completedAt ? resolveValidDate(completedAt, null) : null);
                 const [newEntry] = await db.insert(entries).values({
                     userId,
                     tmdbId,
@@ -401,7 +440,7 @@ router.post(
                     isRewatch: isRewatch || false,
                     isWatching: isWatching || false,
                     startedAt: resolvedStartedAt,
-                    completedAt: !isWatching ? resolveValidDate(completedAt, now) : (completedAt ? resolveValidDate(completedAt, null) : null),
+                    completedAt: resolvedCompletedAt,
                     watchLocation: watchLocation || null,
                     suggestedByUserId: finalSuggestedByUserId,
                     posterPath: posterPath || tmdbPoster || null,
@@ -410,6 +449,7 @@ router.post(
                     currentSeason: resolvedCurrentSeason,
                     seasons: resolvedSeasons,
                     currentEpisode: resolvedCurrentEpisode,
+                    loggedAt: now,
                 }).returning();
                 targetEntryId = newEntry.id;
             }
@@ -620,7 +660,7 @@ router.get('/', optionalAuthMiddleware, async (req: Request, res: Response): Pro
             search,
             limit = '20',
             offset = '0',
-            sortBy = 'watchedAt',
+            sortBy = 'loggedAt',
             order = 'desc',
             isWatching: queryIsWatching,
             userId: queryUserId,
@@ -738,14 +778,21 @@ router.get('/', optionalAuthMiddleware, async (req: Request, res: Response): Pro
         const whereClause = conditions.length > 1 ? and(...conditions) : conditions[0];
 
         // Whitelist allowed sort fields and sort directions
+        const isAsc = String(order).toLowerCase() === 'asc';
         const ALLOWED_SORT_FIELDS: Record<string, any> = {
-            watchedAt: sql`COALESCE(${entries.watchedAt}, ${entries.createdAt})`,
-            createdAt: entries.createdAt,
-            rating: entries.rating,
-            title: entries.title,
+            loggedAt: isAsc ? asc(entries.loggedAt) : desc(entries.loggedAt),
+            watchedAt: isAsc
+                ? sql`${entries.watchedAt} ASC NULLS LAST`
+                : sql`${entries.watchedAt} DESC NULLS LAST`,
+            createdAt: isAsc ? asc(entries.createdAt) : desc(entries.createdAt),
+            rating: isAsc
+                ? sql`${entries.rating} ASC NULLS LAST`
+                : sql`${entries.rating} DESC NULLS LAST`,
+            title: isAsc ? asc(entries.title) : desc(entries.title),
         };
-        const sortColumn = ALLOWED_SORT_FIELDS[sortBy as string] || sql`COALESCE(${entries.watchedAt}, ${entries.createdAt})`;
-        const sortOrder = String(order).toLowerCase() === 'asc' ? asc(sortColumn) : desc(sortColumn);
+        const normalizedSortBy = String(sortBy || 'loggedAt');
+        const sortOrder = ALLOWED_SORT_FIELDS[normalizedSortBy] || (isAsc ? asc(entries.loggedAt) : desc(entries.loggedAt));
+        const secondarySortOrder = normalizedSortBy === 'loggedAt' ? asc(entries.id) : desc(entries.loggedAt);
 
         // Sanitize limit and offset
         const safeLimit = Math.min(Math.max(parseInt(limit as string, 10) || 20, 1), 100);
@@ -771,6 +818,7 @@ router.get('/', optionalAuthMiddleware, async (req: Request, res: Response): Pro
                 startedAt: entries.startedAt,
                 completedAt: entries.completedAt,
                 watchLocation: entries.watchLocation,
+                loggedAt: entries.loggedAt,
                 createdAt: entries.createdAt,
                 updatedAt: entries.updatedAt,
                 posterPath: entries.posterPath,
@@ -799,7 +847,7 @@ router.get('/', optionalAuthMiddleware, async (req: Request, res: Response): Pro
                 .innerJoin(users, eq(entries.userId, users.id))
                 .leftJoin(suggestor, eq(entries.suggestedByUserId, suggestor.id))
                 .where(whereClause)
-                .orderBy(sortOrder)
+                .orderBy(sortOrder, secondarySortOrder)
                 .limit(safeLimit)
                 .offset(safeOffset),
             db.select({ total: count() }).from(entries).where(whereClause)
@@ -1012,6 +1060,7 @@ router.get(
                 startedAt: entries.startedAt,
                 completedAt: entries.completedAt,
                 watchLocation: entries.watchLocation,
+                loggedAt: entries.loggedAt,
                 createdAt: entries.createdAt,
                 updatedAt: entries.updatedAt,
                 posterPath: entries.posterPath,
@@ -1109,6 +1158,7 @@ router.get(
                     startedAt: entries.startedAt,
                     completedAt: entries.completedAt,
                     watchLocation: entries.watchLocation,
+                    loggedAt: entries.loggedAt,
                     createdAt: entries.createdAt,
                     updatedAt: entries.updatedAt,
                     posterPath: entries.posterPath,
@@ -1361,12 +1411,14 @@ router.get('/compare/:targetUserId', authMiddleware, async (req: Request, res: R
                         rating: entryA.rating,
                         review: entryA.review,
                         watchedAt: entryA.watchedAt,
+                        loggedAt: entryA.loggedAt,
                     },
                     entryB: {
                         id: entryB.id,
                         rating: entryB.rating,
                         review: entryB.review,
                         watchedAt: entryB.watchedAt,
+                        loggedAt: entryB.loggedAt,
                     },
                 });
             } else if (entryA) {
@@ -1376,6 +1428,7 @@ router.get('/compare/:targetUserId', authMiddleware, async (req: Request, res: R
                     type: entryA.type,
                     rating: entryA.rating,
                     watchedAt: entryA.watchedAt,
+                    loggedAt: entryA.loggedAt,
                 });
             } else if (entryB) {
                 userBOnlyItems.push({
@@ -1384,6 +1437,7 @@ router.get('/compare/:targetUserId', authMiddleware, async (req: Request, res: R
                     type: entryB.type,
                     rating: entryB.rating,
                     watchedAt: entryB.watchedAt,
+                    loggedAt: entryB.loggedAt,
                 });
             }
         }
@@ -1432,7 +1486,7 @@ router.get(
         try {
             const errors = validationResult(req);
             if (!errors.isEmpty()) {
-                res.status(400).json({ errors: errors.array() });
+                sendValidationErrors(res, errors);
                 return;
             }
 
@@ -1595,8 +1649,7 @@ router.put(
     param('id').isUUID().withMessage('Invalid entry ID'),
     [
         body('title').optional().trim().notEmpty().withMessage('Title cannot be empty'),
-        body('type').optional().isIn(['MOVIE', 'TV_SHOW', 'EPISODE']).withMessage('Invalid entry type'),
-        body('watchedAt').optional({ nullable: true }).isISO8601().withMessage('Invalid date format'),
+        body('type').optional().customSanitizer(sanitizeEntryType).isIn(['MOVIE', 'TV_SHOW', 'EPISODE']).withMessage('Invalid entry type'),
         body('rating').optional({ nullable: true }).isFloat({ min: 0, max: 10 }).withMessage('Rating must be between 0 and 10'),
         body('review').optional({ nullable: true }).trim().isLength({ max: 5000 }).withMessage('Review cannot exceed 5000 characters'),
         body('tags').optional({ nullable: true }).isArray({ max: 20 }).withMessage('Tags must be an array with max 20 items'),
@@ -1615,7 +1668,7 @@ router.put(
         try {
             const errors = validationResult(req);
             if (!errors.isEmpty()) {
-                res.status(400).json({ errors: errors.array() });
+                sendValidationErrors(res, errors);
                 return;
             }
 
@@ -1638,8 +1691,9 @@ router.put(
             const now = new Date();
 
             // 1. Normalize dates to Date objects FIRST before any db operations
+            const isDateOmitted = req.body.watchedAt === null || req.body.watchedAt === '' || req.body.unspecifiedDate === true;
             const isStartDateOmitted = req.body.startedAt === null || req.body.startedAt === '' || req.body.unspecifiedStartDate === true;
-            if (req.body.watchedAt === null || req.body.watchedAt === '' || req.body.unspecifiedDate === true) {
+            if (isDateOmitted) {
                 updateData.watchedAt = null;
             } else if (updateData.watchedAt) {
                 updateData.watchedAt = resolveValidDate(updateData.watchedAt, now);
@@ -1649,19 +1703,32 @@ router.put(
             } else if (updateData.startedAt) {
                 updateData.startedAt = resolveValidDate(updateData.startedAt, null);
             }
-            if (updateData.completedAt) updateData.completedAt = resolveValidDate(updateData.completedAt, null);
+            if (updateData.completedAt === null || updateData.completedAt === '') {
+                updateData.completedAt = null;
+            } else if (updateData.completedAt) {
+                updateData.completedAt = resolveValidDate(updateData.completedAt, null);
+            }
 
+            let transitionedFromWatching = false;
             if (existingEntry.isWatching && (updateData.isWatching === false || updateData.rating || updateData.review)) {
+                transitionedFromWatching = true;
                 updateData.isWatching = false;
                 if (!existingEntry.startedAt && !updateData.startedAt && !isStartDateOmitted) {
                     updateData.startedAt = existingEntry.watchedAt || existingEntry.createdAt;
                 }
-                if (!updateData.completedAt) updateData.completedAt = updateData.watchedAt || now;
-                if (!updateData.watchedAt) updateData.watchedAt = updateData.completedAt;
+                if (!isDateOmitted) {
+                    if (!updateData.completedAt) updateData.completedAt = updateData.watchedAt || now;
+                    if (!updateData.watchedAt) updateData.watchedAt = updateData.completedAt;
+                } else {
+                    updateData.watchedAt = null;
+                    if (req.body.completedAt === undefined) {
+                        updateData.completedAt = null;
+                    }
+                }
             }
 
-            if (updateData.isWatching === false) {
-                if (updateData.completedAt && !updateData.watchedAt && req.body.unspecifiedDate !== true) {
+            if (updateData.isWatching === false && !isDateOmitted) {
+                if (updateData.completedAt && !updateData.watchedAt) {
                     updateData.watchedAt = updateData.completedAt;
                 } else if (updateData.watchedAt && !updateData.completedAt) {
                     updateData.completedAt = updateData.watchedAt;
@@ -1672,7 +1739,12 @@ router.put(
                 // Clear any other active currently-watching sessions for this title
                 await db
                     .update(entries)
-                    .set({ isWatching: false, completedAt: updateData.completedAt || now, watchedAt: updateData.watchedAt || updateData.completedAt || now, updatedAt: now })
+                    .set({
+                        isWatching: false,
+                        completedAt: isDateOmitted ? null : (updateData.completedAt || now),
+                        watchedAt: isDateOmitted ? null : (updateData.watchedAt || updateData.completedAt || now),
+                        updatedAt: now,
+                    })
                     .where(and(eq(entries.userId, userId), eq(entries.tmdbId, existingEntry.tmdbId), eq(entries.isWatching, true)));
             }
             if (updateData.rating !== undefined) {
@@ -1711,6 +1783,9 @@ router.put(
                 if (col in updateData) {
                     cleanUpdateData[col] = updateData[col];
                 }
+            }
+            if (transitionedFromWatching) {
+                cleanUpdateData.loggedAt = now;
             }
             cleanUpdateData.updatedAt = now;
 
@@ -1880,7 +1955,7 @@ router.delete(
         try {
             const errors = validationResult(req);
             if (!errors.isEmpty()) {
-                res.status(400).json({ errors: errors.array() });
+                sendValidationErrors(res, errors);
                 return;
             }
 

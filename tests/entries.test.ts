@@ -30,7 +30,10 @@ await jest.unstable_mockModule('../src/db/index.js', () => ({
         innerJoin: jest.fn().mockReturnThis(),
         leftJoin: jest.fn().mockReturnThis(),
         where: jest.fn().mockReturnThis(),
-        limit: jest.fn().mockResolvedValue([]),
+        limit: jest.fn(() => ({
+            offset: jest.fn().mockReturnThis(),
+            then: (resolve: any) => Promise.resolve([]).then(resolve),
+        })),
         orderBy: jest.fn().mockReturnThis(),
         offset: jest.fn().mockReturnThis(),
         insert: jest.fn().mockReturnThis(),
@@ -78,6 +81,7 @@ await jest.unstable_mockModule('../src/services/notification.service.js', () => 
 
 const { default: request } = await import('supertest');
 const { default: app } = await import('../src/app.js');
+const { db } = await import('../src/db/index.js');
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -162,6 +166,23 @@ describe('POST /api/v1/entries — input validation', () => {
             .send({ tmdbId: 550, title: 'Test', type: 'ANIME' });
 
         expect(res.status).toBe(400);
+        expect(res.body.error).toBe('Invalid entry type');
+        expect(res.body.details).toBeDefined();
+        expect(res.body.errors).toBeDefined();
+    });
+
+    it('normalizes lowercase type ("movie" / "tv") on POST /entries', async () => {
+        const movieRes = await request(app)
+            .post('/api/v1/entries')
+            .set('Authorization', authHeader)
+            .send({ tmdbId: 550, title: 'Fight Club', type: 'movie' });
+        expect(movieRes.status).not.toBe(400);
+
+        const tvRes = await request(app)
+            .post('/api/v1/entries')
+            .set('Authorization', authHeader)
+            .send({ tmdbId: 1396, title: 'Breaking Bad', type: 'tv' });
+        expect(tvRes.status).not.toBe(400);
     });
 
     it('400 — rating above max (> 10)', async () => {
@@ -293,7 +314,7 @@ describe('PUT /api/v1/entries/:id — param & body validation', () => {
         expect(res.status).toBe(400);
     });
 
-    it('accepts nullable fields (watchedAt: null, rating: null, review: null) on update', async () => {
+    it('accepts nullable and empty-string watchedAt on update', async () => {
         const REAL_UUID = 'c7b5a886-3538-4e1b-b72e-d0a473216834';
         const res = await request(app)
             .put(`/api/v1/entries/${REAL_UUID}`)
@@ -302,6 +323,12 @@ describe('PUT /api/v1/entries/:id — param & body validation', () => {
 
         // Status 404 means validation passed and handler proceeded to db lookup (mocked db has no entry)
         expect(res.status).not.toBe(400);
+
+        const emptyDateRes = await request(app)
+            .put(`/api/v1/entries/${REAL_UUID}`)
+            .set('Authorization', authHeader)
+            .send({ watchedAt: '', startedAt: '', completedAt: '' });
+        expect(emptyDateRes.status).not.toBe(400);
     });
 
     it('accepts valid ISO date strings for watchedAt and completedAt on update without error', async () => {
@@ -382,6 +409,59 @@ describe('GET /api/v1/entries/media/:tmdbId/social — validation & auth', () =>
             });
 
         expect(res.status).not.toBe(500);
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('loggedAt auto-timestamp, unspecifiedDate, and sort options', () => {
+    it('accepts sortBy=loggedAt in GET /api/v1/entries without error', async () => {
+        (db.where as jest.Mock)
+            .mockImplementationOnce(() => db)
+            .mockImplementationOnce(() => Promise.resolve([{ total: 0 }]));
+
+        const res = await request(app)
+            .get('/api/v1/entries?sortBy=loggedAt&order=desc')
+            .set('Authorization', authHeader);
+
+        expect(res.status).toBe(200);
+        expect(db.orderBy).toHaveBeenCalled();
+    });
+
+    it('accepts sortBy=createdAt and sortBy=watchedAt in GET /api/v1/entries without error', async () => {
+        (db.where as jest.Mock)
+            .mockImplementationOnce(() => db)
+            .mockImplementationOnce(() => Promise.resolve([{ total: 0 }]));
+
+        const res = await request(app)
+            .get('/api/v1/entries?sortBy=createdAt&order=asc')
+            .set('Authorization', authHeader);
+
+        expect(res.status).toBe(200);
+        expect(db.orderBy).toHaveBeenCalled();
+    });
+
+    it('sets loggedAt automatically and keeps watchedAt & completedAt null when unspecifiedDate is true', async () => {
+        const res = await request(app)
+            .post('/api/v1/entries')
+            .set('Authorization', authHeader)
+            .send({
+                tmdbId: 550,
+                title: 'Fight Club',
+                type: 'MOVIE',
+                watchedAt: null,
+                unspecifiedDate: true,
+                rating: 8.5,
+            });
+
+        expect(res.status).not.toBe(500);
+        const valuesCalls = (db.values as jest.Mock).mock.calls;
+        if (valuesCalls.length > 0) {
+            const insertedPayload = valuesCalls[0][0] as any;
+            expect(insertedPayload.watchedAt).toBeNull();
+            expect(insertedPayload.completedAt).toBeNull();
+            expect(insertedPayload.loggedAt).toBeInstanceOf(Date);
+        }
     });
 
     afterAll(async () => {

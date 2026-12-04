@@ -155,6 +155,9 @@ class TMDbService {
    */
   private getTtlForUrl(url: string = ''): number {
     if (url.includes('/trending/')) return 60 * 60 * 1000; // 1 hour
+    if (url.includes('/now_playing') || url.includes('/on_the_air') || url.includes('/airing_today')) return 60 * 60 * 1000; // 1 hour
+    if (url.includes('/upcoming')) return 2 * 60 * 60 * 1000; // 2 hours
+    if (url.includes('/collection/')) return 24 * 60 * 60 * 1000; // 24 hours
     if (url.includes('/recommendations')) return 6 * 60 * 60 * 1000; // 6 hours
     if (url.includes('/search/')) return 15 * 60 * 1000; // 15 mins
     if (url.includes('/discover/')) return 30 * 60 * 1000; // 30 mins
@@ -460,6 +463,80 @@ class TMDbService {
   }
 
   /**
+   * Get movie collection details (franchises / sequels)
+   */
+  async getCollectionDetails(collectionId: number): Promise<any> {
+    try {
+      return await this.requestWithRetry({
+        url: `/collection/${collectionId}`,
+      });
+    } catch (error: any) {
+      if (error?.response?.status === 404) {
+        return null;
+      }
+      console.error(`Error getting collection ${collectionId}:`, error);
+      return null;
+    }
+  }
+
+  /**
+   * Get movies currently playing in theaters
+   */
+  async getNowPlayingMovies(page: number = 1): Promise<TMDbSearchResult> {
+    try {
+      const res = await this.requestWithRetry<TMDbSearchResult>({
+        url: '/movie/now_playing',
+        params: { page },
+      });
+      return {
+        ...res,
+        results: (res.results || []).map((r: any) => ({ ...r, media_type: 'movie' })),
+      };
+    } catch (error) {
+      console.error('Error getting now playing movies:', error);
+      return { page, results: [], total_pages: 1, total_results: 0 };
+    }
+  }
+
+  /**
+   * Get upcoming movie releases
+   */
+  async getUpcomingMovies(page: number = 1): Promise<TMDbSearchResult> {
+    try {
+      const res = await this.requestWithRetry<TMDbSearchResult>({
+        url: '/movie/upcoming',
+        params: { page },
+      });
+      return {
+        ...res,
+        results: (res.results || []).map((r: any) => ({ ...r, media_type: 'movie' })),
+      };
+    } catch (error) {
+      console.error('Error getting upcoming movies:', error);
+      return { page, results: [], total_pages: 1, total_results: 0 };
+    }
+  }
+
+  /**
+   * Get TV shows currently on the air
+   */
+  async getOnTheAirTV(page: number = 1): Promise<TMDbSearchResult> {
+    try {
+      const res = await this.requestWithRetry<TMDbSearchResult>({
+        url: '/tv/on_the_air',
+        params: { page },
+      });
+      return {
+        ...res,
+        results: (res.results || []).map((r: any) => ({ ...r, media_type: 'tv' })),
+      };
+    } catch (error) {
+      console.error('Error getting on-the-air TV shows:', error);
+      return { page, results: [], total_pages: 1, total_results: 0 };
+    }
+  }
+
+  /**
    * Get globally top-rated movies or TV shows
    */
   async getTopRated(mediaType: 'movie' | 'tv' = 'movie', page: number = 1): Promise<TMDbSearchResult> {
@@ -536,6 +613,10 @@ class TMDbService {
     watchRegion?: string;
     sortBy?: string;
     voteCountGte?: number;
+    primaryReleaseDateGte?: string;
+    primaryReleaseDateLte?: string;
+    airDateGte?: string;
+    airDateLte?: string;
     page?: number;
     query?: string;
   }): Promise<TMDbSearchResult> {
@@ -549,6 +630,10 @@ class TMDbService {
       watchRegion,
       sortBy = 'popularity.desc',
       voteCountGte = 5,
+      primaryReleaseDateGte,
+      primaryReleaseDateLte,
+      airDateGte,
+      airDateLte,
       page = 1,
       query,
     } = options;
@@ -627,6 +712,12 @@ class TMDbService {
         if (watchRegion) {
           params.watch_region = watchRegion;
         }
+        if (primaryReleaseDateGte) {
+          params['primary_release_date.gte'] = primaryReleaseDateGte;
+        }
+        if (primaryReleaseDateLte) {
+          params['primary_release_date.lte'] = primaryReleaseDateLte;
+        }
 
         const res = await this.requestWithRetry<TMDbSearchResult>({
           url: '/discover/movie',
@@ -657,6 +748,12 @@ class TMDbService {
         }
         if (watchRegion) {
           params.watch_region = watchRegion;
+        }
+        if (airDateGte) {
+          params['air_date.gte'] = airDateGte;
+        }
+        if (airDateLte) {
+          params['air_date.lte'] = airDateLte;
         }
 
         const res = await this.requestWithRetry<TMDbSearchResult>({
