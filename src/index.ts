@@ -77,6 +77,7 @@ try {
         ALTER TABLE "entries" ALTER COLUMN "logged_at" SET DEFAULT now();
         ALTER TABLE "entries" ALTER COLUMN "logged_at" SET NOT NULL;
         CREATE INDEX IF NOT EXISTS "entries_logged_at_idx" ON "entries" ("logged_at");
+        CREATE INDEX IF NOT EXISTS "entries_completed_at_idx" ON "entries" ("completed_at");
         CREATE INDEX IF NOT EXISTS "entries_user_logged_idx" ON "entries" ("user_id", "logged_at");
 
         CREATE TABLE IF NOT EXISTS "episode_watches" (

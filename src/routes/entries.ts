@@ -781,6 +781,9 @@ router.get('/', optionalAuthMiddleware, async (req: Request, res: Response): Pro
         const isAsc = String(order).toLowerCase() === 'asc';
         const ALLOWED_SORT_FIELDS: Record<string, any> = {
             loggedAt: isAsc ? asc(entries.loggedAt) : desc(entries.loggedAt),
+            completedAt: isAsc
+                ? sql`COALESCE(${entries.completedAt}, ${entries.watchedAt}) ASC NULLS LAST`
+                : sql`COALESCE(${entries.completedAt}, ${entries.watchedAt}) DESC NULLS LAST`,
             watchedAt: isAsc
                 ? sql`${entries.watchedAt} ASC NULLS LAST`
                 : sql`${entries.watchedAt} DESC NULLS LAST`,
@@ -1727,11 +1730,18 @@ router.put(
                 }
             }
 
-            if (updateData.isWatching === false && !isDateOmitted) {
-                if (updateData.completedAt && !updateData.watchedAt) {
-                    updateData.watchedAt = updateData.completedAt;
-                } else if (updateData.watchedAt && !updateData.completedAt) {
-                    updateData.completedAt = updateData.watchedAt;
+            const finalIsWatching = updateData.isWatching !== undefined
+                ? Boolean(updateData.isWatching)
+                : existingEntry.isWatching;
+            if (!finalIsWatching) {
+                if (!isDateOmitted) {
+                    if (updateData.completedAt && !updateData.watchedAt) {
+                        updateData.watchedAt = updateData.completedAt;
+                    } else if (updateData.watchedAt && !updateData.completedAt) {
+                        updateData.completedAt = updateData.watchedAt;
+                    }
+                } else if (req.body.completedAt === undefined) {
+                    updateData.completedAt = null;
                 }
             }
 

@@ -428,7 +428,7 @@ describe('loggedAt auto-timestamp, unspecifiedDate, and sort options', () => {
         expect(db.orderBy).toHaveBeenCalled();
     });
 
-    it('accepts sortBy=createdAt and sortBy=watchedAt in GET /api/v1/entries without error', async () => {
+    it('accepts sortBy=createdAt, sortBy=watchedAt, and sortBy=completedAt in GET /api/v1/entries without error', async () => {
         (db.where as jest.Mock)
             .mockImplementationOnce(() => db)
             .mockImplementationOnce(() => Promise.resolve([{ total: 0 }]));
@@ -439,6 +439,26 @@ describe('loggedAt auto-timestamp, unspecifiedDate, and sort options', () => {
 
         expect(res.status).toBe(200);
         expect(db.orderBy).toHaveBeenCalled();
+
+        (db.where as jest.Mock)
+            .mockImplementationOnce(() => db)
+            .mockImplementationOnce(() => Promise.resolve([{ total: 0 }]));
+
+        const completedDescRes = await request(app)
+            .get('/api/v1/entries?sortBy=completedAt&order=desc')
+            .set('Authorization', authHeader);
+
+        expect(completedDescRes.status).toBe(200);
+
+        (db.where as jest.Mock)
+            .mockImplementationOnce(() => db)
+            .mockImplementationOnce(() => Promise.resolve([{ total: 0 }]));
+
+        const completedAscRes = await request(app)
+            .get('/api/v1/entries?sortBy=completedAt&order=asc')
+            .set('Authorization', authHeader);
+
+        expect(completedAscRes.status).toBe(200);
     });
 
     it('sets loggedAt automatically and keeps watchedAt & completedAt null when unspecifiedDate is true', async () => {

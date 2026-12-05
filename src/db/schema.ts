@@ -101,6 +101,7 @@ export const entries = pgTable('entries', {
 }, (table) => ({
     userIndex: index('entries_user_id_idx').on(table.userId),
     watchedAtIndex: index('entries_watched_at_idx').on(table.watchedAt),
+    completedAtIndex: index('entries_completed_at_idx').on(table.completedAt),
     loggedAtIndex: index('entries_logged_at_idx').on(table.loggedAt),
     tmdbIndex: index('entries_tmdb_id_idx').on(table.tmdbId),
     suggestedByIndex: index('entries_suggested_by_user_id_idx').on(table.suggestedByUserId),
