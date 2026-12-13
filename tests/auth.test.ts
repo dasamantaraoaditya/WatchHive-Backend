@@ -391,6 +391,13 @@ describe('GET /health', () => {
         expect(res.headers).toHaveProperty('content-security-policy');
         expect(res.headers['content-security-policy']).toContain("default-src 'self'");
     });
+
+    it('503 — returns Service Unavailable when database check fails', async () => {
+        mockCheckDb.mockResolvedValueOnce(false);
+        const res = await request(app).get('/health');
+        expect(res.status).toBe(503);
+        expect(res.body.database).toBe('disconnected');
+    });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

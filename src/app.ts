@@ -197,11 +197,11 @@ import { checkDbHealth } from './db/index.js';
  *                   example: production
  */
 app.get('/health', async (_req, res) => {
-    const isDbHealthy = await checkDbHealth();
+    const isDbHealthy = await checkDbHealth(4000);
     const isEmailConfigured = emailService.isConfigured();
     const cleanStr = (s?: string) => (s ? s.trim().replace(/^["']|["']$/g, '') : '');
     const rKey = cleanStr(config.email.resendApiKey || process.env.RESEND_API_KEY || process.env.RESEND_KEY);
-    res.json({
+    res.status(isDbHealthy ? 200 : 503).json({
         status: isDbHealthy ? 'ok' : 'error',
         version: '1.0.4-verified-domain',
         database: isDbHealthy ? 'connected' : 'disconnected',
