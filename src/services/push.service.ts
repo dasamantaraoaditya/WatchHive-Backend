@@ -244,28 +244,21 @@ export const pushService = {
      */
     saveDeviceToken: async (userId: string, token: string, platform = 'android') => {
         try {
-            const [existing] = await db
-                .select()
-                .from(deviceTokens)
-                .where(eq(deviceTokens.token, token))
-                .limit(1);
-
-            if (existing) {
-                await db
-                    .update(deviceTokens)
-                    .set({
-                        userId,
-                        platform,
-                        updatedAt: new Date(),
-                    })
-                    .where(eq(deviceTokens.token, token));
-            } else {
-                await db.insert(deviceTokens).values({
+            await db
+                .insert(deviceTokens)
+                .values({
                     userId,
                     token,
                     platform,
+                })
+                .onConflictDoUpdate({
+                    target: deviceTokens.token,
+                    set: {
+                        userId,
+                        platform,
+                        updatedAt: new Date(),
+                    },
                 });
-            }
 
             return true;
         } catch (error) {

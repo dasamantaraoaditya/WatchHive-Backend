@@ -1,7 +1,7 @@
 import app from './app.js';
 import { config } from './config.js';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import { db } from './db/index.js';
+import { db, startDbHealthWatchdog, stopDbHealthWatchdog, closeDbPool } from './db/index.js';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -10,8 +10,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Graceful shutdown handler
 const gracefulShutdown = async (signal: string) => {
     console.log(`\n${signal} received. Starting graceful shutdown...`);
+    stopDbHealthWatchdog();
 
     try {
+        await closeDbPool();
         process.exit(0);
     } catch (error) {
         console.error('Error during shutdown:', error);
@@ -112,6 +114,7 @@ app.listen(Number(serverPort), '0.0.0.0', () => {
     console.log(`   POST /api/v1/auth/refresh`);
     console.log(`   POST /api/v1/auth/logout`);
     console.log(`\n✨ Ready to accept requests!\n`);
+    startDbHealthWatchdog();
 });
 
 // Handle unhandled promise rejections
