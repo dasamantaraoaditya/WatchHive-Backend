@@ -762,7 +762,8 @@
             </button>
             <div class="sidebar-items">
                 <a href="#devops-workflow" class="nav-item">Cross-Repo Release Guide</a>
-                <a href="#devops-deploy" class="nav-item">Railway & Vercel Pipelines</a>
+                <a href="#devops-deploy" class="nav-item">Railway &amp; Vercel Pipelines</a>
+                <a href="#devops-observability" class="nav-item">Observability &amp; Uptime Alerts</a>
             </div>
         </div>
     </aside>
@@ -1714,6 +1715,25 @@ flowchart TD
                 <div class="feature-card">
                     <h4>3. Mobile Third</h4>
                     <p>Update Dart models, add API endpoint constant, update Riverpod notifier, test with <code>flutter analyze</code> and build APK/iOS.</p>
+                </div>
+            </div>
+
+            <h3 id="devops-observability" class="subsection-title">Out-of-App Observability, DB Resilience &amp; Uptime Monitoring</h3>
+            <p>
+                WatchersHive separates operational monitoring from consumer features so normal traffic runs with zero extra memory or database load:
+            </p>
+            <div class="features-grid">
+                <div class="feature-card">
+                    <h4>Stateless Failure &amp; Latency Logs</h4>
+                    <p><code>requestLoggerMiddleware</code> stamps <code>X-Request-Id</code> and logs 1-line JSON to Railway Log Explorer <strong>only</strong> on failing (<code>&ge;400</code>) or slow (<code>&ge;2000ms</code>) requests with sensitive query params redacted.</p>
+                </div>
+                <div class="feature-card">
+                    <h4>Self-Healing DB Pool</h4>
+                    <p><code>pool-utils.ts</code> enforces 5m socket rotation (<code>max_lifetime</code>), TCP keepalives, <code>15s</code> query timeouts, a <code>4s</code> bounded <code>/health</code> check (returning <code>503</code> when degraded), and debounced pool recycling.</p>
+                </div>
+                <div class="feature-card">
+                    <h4>External Uptime Monitor</h4>
+                    <p>GitHub Actions workflow <code>uptime-monitor.yml</code> runs <code>scripts/uptime-check.mjs</code> every 10 minutes outside Railway/Vercel to verify DB health, latency, rate-limit headroom, and web availability via Resend/webhook alerts.</p>
                 </div>
             </div>
         </section>

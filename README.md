@@ -137,10 +137,12 @@ flowchart TD
 ```text
 src/
 ├── config/           # Swagger and system configuration
-├── db/               # Drizzle database connection and schema definitions
-│   ├── index.ts      # Connection pooler setup
+├── db/               # Drizzle database connection, resilient pooler, and schema
+│   ├── index.ts      # Live proxy to managed PostgreSQL connection pool
+│   ├── pool-utils.ts # Pool rotation, statement timeouts & 60s health watchdog
 │   └── schema.ts     # PostgreSQL tables, relations, and enums
-├── middleware/       # JWT auth, error handling, rate limiting
+├── middleware/       # JWT auth, error handling, rate limiting, request logger
+│   └── request-logger.middleware.ts # Stateless JSON logger for >=400 / >=2s requests
 ├── routes/           # RESTful API route declarations
 │   ├── auth.routes.ts
 │   ├── entries.ts
@@ -154,6 +156,7 @@ src/
 └── index.ts          # Server entry point & graceful shutdown
 scripts/
 ├── seed-staging.ts   # Staging seed script
+├── uptime-check.mjs  # Out-of-band production uptime, latency & rate-limit monitor
 └── perf-benchmark.ts # Autocannon performance test suite
 ```
 
@@ -298,4 +301,5 @@ This repository is optimized for AI pair programming with Antigravity:
   - `debug-api`: Runbook for CORS, rate limiting, and cache troubleshooting.
   - `db-migration`: Safe Drizzle ORM migration generation and idempotent runtime guards.
 - **Quality Hooks (`.agents/hooks.json`)**: Automatic session validation.
+- **External Uptime Check (`npm run monitor:uptime -- --dry-run`)**: Probes Production API `/health`, `/api/v1/app/version`, and `https://www.watchershive.com/` (scheduled every 10m in `.github/workflows/uptime-monitor.yml`).
 
