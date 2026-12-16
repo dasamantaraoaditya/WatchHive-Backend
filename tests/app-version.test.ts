@@ -64,5 +64,22 @@ describe('App Version Logic & Endpoint', () => {
             expect(res.headers['x-api-version']).toBe('2.0');
             expect(res.body).toHaveProperty('latestVersion');
         });
+
+        it('prompts 1.0.54 clients to update to 1.0.55 and exposes real store URLs', async () => {
+            const iosOld = await request(app)
+                .get('/api/v1/app/version?platform=ios&currentVersion=1.0.54')
+                .expect(200);
+
+            expect(iosOld.body.latestVersion).toBe('1.0.55');
+            expect(iosOld.body.updateAvailable).toBe(true);
+            expect(iosOld.body.forceUpdate).toBe(false);
+            expect(iosOld.body.storeUrl).toContain('6824903815');
+
+            const iosCurrent = await request(app)
+                .get('/api/v1/app/version?platform=ios&currentVersion=1.0.55')
+                .expect(200);
+
+            expect(iosCurrent.body.updateAvailable).toBe(false);
+        });
     });
 });

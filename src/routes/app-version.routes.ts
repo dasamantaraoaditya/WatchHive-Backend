@@ -23,19 +23,24 @@ export function getAppVersionConfig(platform: 'ios' | 'android') {
     const isIos = platform === 'ios';
 
     const latestVersion = isIos
-        ? (process.env.APP_LATEST_VERSION_IOS || '1.0.44')
-        : (process.env.APP_LATEST_VERSION_ANDROID || '1.0.44');
+        ? (process.env.APP_LATEST_VERSION_IOS || '1.0.55')
+        : (process.env.APP_LATEST_VERSION_ANDROID || '1.0.55');
 
     const minimumVersion = isIos
         ? (process.env.APP_MIN_VERSION_IOS || '1.0.0')
         : (process.env.APP_MIN_VERSION_ANDROID || '1.0.0');
 
     const storeUrl = isIos
-        ? (process.env.APP_STORE_URL_IOS || 'https://apps.apple.com/app/watchershive/id6740000000')
+        ? (process.env.APP_STORE_URL_IOS || 'https://apps.apple.com/app/watchershive/id6824903815')
         : (process.env.APP_STORE_URL_ANDROID || 'https://play.google.com/store/apps/details?id=com.watchhive.watchhive_mobile');
 
-    const releaseNotes = process.env.APP_RELEASE_NOTES ||
-        '• 2026 Year-End Review slideshow & Instagram Story sharing\n• Honey Level Badges & Daily Watch Streak tracking\n• Performance optimizations and bug fixes';
+    const rawNotes = process.env.APP_RELEASE_NOTES ||
+        '• Year-End Review: View your annual slideshow & share Story/Post cards or links.\n' +
+        '• Feed News: Personalized updates on new seasons, episodes, sequels & releases.\n' +
+        '• Shareable Rankings: Export and share your Ranked Stacks cleanly.\n' +
+        '• Card Dates & Quick Clear: Clearer watch dates and a clear button for Suggested By.\n' +
+        '• Fresher Suggestions & Polish: Non-repeating friend suggestions and friendlier error messages.';
+    const releaseNotes = rawNotes.replace(/\\n/g, '\n');
 
     return { latestVersion, minimumVersion, storeUrl, releaseNotes };
 }
