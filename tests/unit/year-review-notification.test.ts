@@ -1,5 +1,5 @@
 import { describe, it, expect } from '@jest/globals';
-import { buildYearReviewNotificationContent } from '../../src/services/notification.service.js';
+import { buildYearReviewNotificationContent } from '../../src/utils/year-review-notification.util.js';
 
 describe('Year-End Review Notification Content', () => {
     it('builds campaign key, directions to view & share, and deep link url', () => {

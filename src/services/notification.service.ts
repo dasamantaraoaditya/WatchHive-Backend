@@ -3,6 +3,9 @@ import { notifications, users } from '../db/schema.js';
 import { eq, and, desc, count, inArray, sql } from 'drizzle-orm';
 import sseManager from './sse.service.js';
 import pushService from './push.service.js';
+import { buildYearReviewNotificationContent } from '../utils/year-review-notification.util.js';
+
+export { buildYearReviewNotificationContent };
 
 export interface YearReviewBroadcastOptions {
     year?: number;
@@ -10,21 +13,6 @@ export interface YearReviewBroadcastOptions {
     skipPush?: boolean;
     userIds?: string[];
     batchSize?: number;
-}
-
-export function buildYearReviewNotificationContent(year: number) {
-    return {
-        campaignKey: `year_review_${year}`,
-        year,
-        title: `Your ${year} Year-End Review is Ready!`,
-        message: `Relive everything you watched in ${year} — your top genres, friends who influenced you, and favorite picks.`,
-        directions: [
-            'Tap here or open Profile → Show Your Year-End Review anytime.',
-            'Swipe through your 5 personalized Rewind slides.',
-            'Tap Share on Slide 5 (or any card) to post a Story/Post card or copy your shareable link.',
-        ],
-        url: `/watch-hive/year-review?year=${year}`,
-    };
 }
 
 export const notificationService = {
