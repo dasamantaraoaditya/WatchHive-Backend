@@ -25,6 +25,13 @@ export const errorHandler = (
     const statusCode = err?.statusCode || err?.status;
     const isAppError = err instanceof AppError || err?.isOperational === true;
 
+    if (err?.message && !res.locals.requestError) {
+        res.locals.requestError = String(err.message).slice(0, 500);
+    }
+    if (err?.code && !res.locals.requestErrorCode) {
+        res.locals.requestErrorCode = String(err.code).slice(0, 80);
+    }
+
     // Operational client errors (4xx or explicit status)
     if (statusCode && statusCode >= 400 && statusCode < 500) {
         res.status(statusCode).json({

@@ -16,6 +16,7 @@
         "test:bun": "bun test",
         "test:watch": "jest --watch",
         "lint": "eslint src --ext .ts",
+        "monitor:uptime": "node scripts/uptime-check.mjs",
         "security:audit": "npm audit --omit=dev --audit-level=high"
     },
     "keywords": [
