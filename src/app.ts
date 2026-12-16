@@ -29,6 +29,7 @@ import reportsRoutes from './routes/reports.routes.js';
 import appVersionRoutes from './routes/app-version.routes.js';
 import episodeRoutes from './routes/episode.routes.js';
 import { apiLimiter } from './middleware/rate-limit.middleware.js';
+import { requestLoggerMiddleware } from './middleware/request-logger.middleware.js';
 import { emailService } from './services/email.service.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -162,6 +163,9 @@ app.use(
 // Body parsing
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
+
+// Stateless request-failure & slow-request JSON logger (zero overhead on healthy fast responses)
+app.use(requestLoggerMiddleware);
 
 // Logging
 if (config.nodeEnv === 'development') {
