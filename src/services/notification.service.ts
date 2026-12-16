@@ -73,20 +73,25 @@ export const notificationService = {
      * Mark notification as read
      */
     markAsRead: async (notificationId: string, userId: string) => {
-        return await db
+        const updated = await db
             .update(notifications)
             .set({ isRead: true })
             .where(and(eq(notifications.id, notificationId), eq(notifications.userId, userId)));
+        const unreadCount = await notificationService.getUnreadCount(userId);
+        sseManager.sendToUser(userId, 'unread-count', { count: unreadCount });
+        return updated;
     },
 
     /**
      * Mark all notifications as read
      */
     markAllAsRead: async (userId: string) => {
-        return await db
+        const updated = await db
             .update(notifications)
             .set({ isRead: true })
             .where(and(eq(notifications.userId, userId), eq(notifications.isRead, false)));
+        sseManager.sendToUser(userId, 'unread-count', { count: 0 });
+        return updated;
     },
 
     /**
