@@ -27,6 +27,7 @@
 17. [Reactive State & Real-Time Sync Architecture](#17-reactive-state--real-time-sync-architecture)
 18. [Master Design System & The Golden Contrast Rule](#18-master-design-system--the-golden-contrast-rule)
 19. [Mobile-Responsive Web & PWA UX](#19-mobile-responsive-web--pwa-ux)
+20. [Year-End Review, Feed News & Platform Parity Updates](#20-year-end-review-feed-news--platform-parity-updates)
 
 ---
 
@@ -512,6 +513,31 @@ WatchersHive adheres strictly to the **Warm Honey & Cream Aesthetic** across all
 ### 19.2 Keyboard Avoidance & Non-Restricting Overlays
 - All quick-add modals and reply banners calculate dynamic `viewport` heights and safe area padding (`env(safe-area-inset-bottom)`).
 - Quick Add banners auto-collapse or scroll into view when virtual keyboards open, ensuring input fields and submit buttons are never obscured.
+
+---
+
+## 20. Year-End Review, Feed News & Platform Parity Updates
+
+### 20.1 Interactive Year-End Review & Story Export
+- **Discovery & Access**: Accessible from the user profile (**Show Your Year-End Review**) and announced once via an in-app feed banner and `YEAR_REVIEW` notification (`/api/v1/notifications/broadcast/year-review`).
+- **5-Slide Breakdown** (`/api/v1/stats/year-review`):
+  1. Overview stats & activity summary for the year
+  2. **Top Influencers**: Friends who sent the most suggestions and highest-rated recommendations
+  3. **Genre DNA**: Favorite genres and full breakdown watched during the year
+  4. **Top-Rated Movies & TV Shows**: Highest-rated watches of the year
+  5. **Shareable Wrap Cards**: Exports high-resolution Instagram Story (`9:16`) / Post (`4:5`) cards and public shareable links (`/watch-hive/year-review/:year/:username`).
+
+### 20.2 Personalized Feed News (`FeedNewsService`)
+- Surfaces cinema updates inline in the Hive Feed (`IN_THEATERS`, `COMING_SOON`, `NEW_SEASON`, `NEW_EPISODE`, `UPCOMING_EPISODE`, `SEQUEL_NEWS`) tailored to a user's logged shows, movie collections, and watch preferences, with per-item dismissal support.
+
+### 20.3 Shareable Ranking Stacks
+- Ranked Stacks can be shared via dedicated public URLs (`/watch-hive/rankings/:stackId` / `/rankings?stackId=...`) and exported as **Leaderboard** or **Poster Collage** story cards on Web and Mobile.
+
+### 20.4 Card Timestamps, Controls & Error Resilience
+- **Standard Card Dates**: `Currently Watching` cards show `Started` (`startedAt`) and `Logged` (`loggedAt`); `Entries` cards show `Completed` (`completedAt`/`watchedAt`) and `Logged` (`loggedAt`); `Watchlist` cards show `Added` (`addedAt`) using standard platform icons.
+- **Suggested-By Clear Control**: All watch/watchlist forms expose a clear/close control on the "Suggested By" selector across Web and Mobile.
+- **Notifications ActivityHub (Web)**: Features Honey Gold **Mark All as Read** (`done_all`) with optimistic UI state, stale-fetch epoch protection, `44×44px` close button, and real-time SSE unread-count synchronization (`accessToken` + `unread-count` events).
+- **Mobile Error Masking**: Global `DioException` sanitization ensures raw HTTP/network exception messages never appear in mobile UI alerts.
 
 ---
 

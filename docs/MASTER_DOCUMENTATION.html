@@ -676,8 +676,11 @@
                 <a href="#feature-compare" class="nav-item">Social Taste Compare</a>
                 <a href="#feature-preferences" class="nav-item">Unified Watch Preferences</a>
                 <a href="#feature-gamification" class="nav-item">XP, Streaks & Badges</a>
-                <a href="#feature-qr" class="nav-item">QR Codes & Universal Links</a>
+                <a href="#feature-qr" class="nav-item">QR Codes &amp; Universal Links</a>
                 <a href="#feature-reactive" class="nav-item">Reactive Real-Time State Sync</a>
+                <a href="#feature-year-review" class="nav-item">Year-End Review &amp; Wrap Cards</a>
+                <a href="#feature-feed-news" class="nav-item">Personalized Feed News</a>
+                <a href="#feature-activityhub" class="nav-item">ActivityHub &amp; Card Standards</a>
             </div>
         </div>
 
@@ -1067,6 +1070,24 @@ flowchart TD
                 <li><code>continueWatchingProvider</code> and <code>feedProvider</code> reflect episode logs and completed watches immediately.</li>
                 <li>Profile tabs, badges, and counters dynamically synchronize without requiring manual pull-to-refresh.</li>
             </ul>
+
+            <!-- 4.16 YEAR-END REVIEW -->
+            <h3 id="feature-year-review" class="subsection-title">4.16 Year-End Review &amp; Shareable Story Cards</h3>
+            <p>
+                Interactive 5-slide annual recap surfaced on Profiles and announced via a one-time Feed banner and <code>YEAR_REVIEW</code> notification. Highlights Top Influencers (most &amp; best suggestions), favorite genres, and top-rated titles, and exports 9:16 Story / 4:5 Post cards or public share URLs (<code>/watch-hive/year-review/:year/:username</code>).
+            </p>
+
+            <!-- 4.17 FEED NEWS -->
+            <h3 id="feature-feed-news" class="subsection-title">4.17 Personalized Feed News &amp; Shared Ranking Stacks</h3>
+            <p>
+                Inline cinema news cards (<code>NEW_SEASON</code>, <code>NEW_EPISODE</code>, <code>UPCOMING_EPISODE</code>, <code>SEQUEL_NEWS</code>, <code>IN_THEATERS</code>, <code>COMING_SOON</code>) tailored to each user&apos;s watch history and preferences, alongside shareable public Ranking Stack links and Leaderboard/Collage story exports.
+            </p>
+
+            <!-- 4.18 ACTIVITYHUB & CARD STANDARDS -->
+            <h3 id="feature-activityhub" class="subsection-title">4.18 ActivityHub, Entry Card Timestamps &amp; UX Standards</h3>
+            <p>
+                Consistent cross-platform ergonomics: standard date icons across Currently Watching (<code>Started</code> + <code>Logged</code>), Entries (<code>Completed</code> + <code>Logged</code>), and Watchlist (<code>Added</code>) cards; clear/close controls on the <strong>Suggested By</strong> dropdown; global user-friendly <code>DioException</code> error masking on Mobile; and Honey Gold <strong>Mark All as Read</strong> with optimistic SSE sync in the Web ActivityHub.
+            </p>
         </section>
 
         <!-- 5. DESIGN SYSTEM -->
