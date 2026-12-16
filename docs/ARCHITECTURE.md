@@ -51,11 +51,14 @@ src/
 │   │   ├── follows.ts      # Social graph (follower/following edges)
 │   │   ├── suggestions.ts  # Movie suggestions & thank-you impact marks
 │   │   └── notifications.ts# Notifications & device push tokens
+│   ├── index.ts            # Self-healing Postgres pool proxy & Drizzle setup
+│   ├── pool-utils.ts       # Supavisor-safe pool rotation, timeouts & watchdog
 │   └── migrations/         # Generated SQL migration files (drizzle-kit)
 ├── middleware/             # Express middlewares
 │   ├── auth.ts             # JWT Bearer token validation and user hydration
 │   ├── errorHandler.ts     # Centralized error response & HTTP status mapping
-│   ├── rateLimiter.ts      # Redis/Memory sliding window rate limiting
+│   ├── rateLimiter.ts      # Proxy-aware sliding window rate limiting
+│   ├── request-logger.middleware.ts # Stateless failure/slow-request JSON logger
 │   └── validation.ts       # Zod / schema payload validation
 ├── routes/                 # Express route definitions
 ├── services/               # Core business logic and algorithmic computation
@@ -225,3 +228,24 @@ erDiagram
   ```
 - **Branch Protection & Review**:
   - Direct pushes to `main` are protected. All feature and bugfix work passes through `staging` via pull request and automated CI test validation.
+
+---
+
+## 📡 7. Out-of-App Observability, DB Resilience & Uptime Monitoring
+
+WatchHive keeps observability **independent of user-facing features** and **zero-overhead on healthy traffic**:
+
+1. **Stateless Failure & Latency JSON Logger (`src/middleware/request-logger.middleware.ts`)**:
+   - Attaches/forwards `X-Request-Id` on every response so client errors map directly to server logs.
+   - **Zero overhead on fast healthy requests**: responses with `statusCode < 400` and `durationMs < 2000` (plus healthy `200` `/health` probes) exit immediately without JSON serialization or I/O.
+   - Emits 1-line structured JSON (`level`, `type: "http_request"`, `requestId`, `method`, `route`, sanitized `path`, `statusCode`, `durationMs`, `edgeTrace`, `rateLimit`, `errorCode`, `error`) **only** on failing (`>= 400`) or slow (`>= 2000 ms`, configurable via `SLOW_REQUEST_THRESHOLD_MS`) requests for filtering in Railway Log Explorer (`@type:http_request`, `@statusCode:>=400`, `@statusCode:429`, `@durationMs:>=2000`).
+   - Automatically redacts sensitive query parameters (`token`, `code`, `password`, `secret`, `apikey`, `refresh_token`, `access_token`).
+
+2. **Database Pool Resilience & Health Watchdog (`src/db/pool-utils.ts`, `src/db/index.ts`)**:
+   - Configures `postgres.js` for Supabase Supavisor transaction pooling (`prepare: false`, `max_lifetime: 300s`, `keep_alive: 30s`, `idle_timeout: 20s`, `connect_timeout: 10s`, `statement_timeout: 15000ms`, `fetch_types: false`), stripping Prisma-only `?pgbouncer=true` via `sanitizePostgresUrl()`.
+   - Wraps `client` and `db` in live proxies so debounced `resetDbPool()` cleanly rotates wedged sockets without dropping server availability.
+   - `GET /health` runs a bounded 4-second `checkDbHealth()` check (returning `503` when degraded), backed by a non-blocking 60-second `startDbHealthWatchdog()` `.unref()` interval.
+
+3. **External Out-of-Band Uptime Monitor (`scripts/uptime-check.mjs` & `.github/workflows/uptime-monitor.yml`)**:
+   - Runs outside Railway and Vercel every 10 minutes via GitHub Actions (`cron: '*/10 * * * *'`), verifying Production API `/health` (`database: "connected"`), `/api/v1/app/version` (latency + `ratelimit` headroom), `https://www.watchershive.com/`, and `/watch-hive/login`.
+   - Alerts via Resend email (`RESEND_API_KEY`, `ALERT_EMAIL`) and/or webhook (`ALERT_WEBHOOK_URL`) when endpoints fail, exceed latency thresholds, or drop below 5% rate-limit headroom.

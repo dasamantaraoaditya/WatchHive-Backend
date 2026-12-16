@@ -43,9 +43,16 @@ try {
     // Do not block startup for migration errors — log and continue
 }
 
-// Ensure critical schema columns exist idempotently to prevent any runtime mismatch
+// Ensure critical schema columns & enum values exist idempotently to prevent any runtime mismatch
 try {
     const { sql } = await import('drizzle-orm');
+    // Enum alteration runs standalone (PostgreSQL disallows ADD VALUE inside some multi-statement blocks)
+    try {
+        await db.execute(sql`ALTER TYPE "public"."NotificationType" ADD VALUE IF NOT EXISTS 'YEAR_REVIEW';`);
+    } catch (enumErr) {
+        console.error('⚠️ NotificationType enum check warning:', enumErr);
+    }
+
     await db.execute(sql`
         ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "is_email_verified" boolean DEFAULT true NOT NULL;
         ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "email_verification_token" text;
@@ -66,6 +73,21 @@ try {
         ALTER TABLE "entries" ADD COLUMN IF NOT EXISTS "total_episodes_watched" integer DEFAULT 0 NOT NULL;
         ALTER TABLE "entries" ADD COLUMN IF NOT EXISTS "total_episodes_count" integer;
         ALTER TABLE "entries" ALTER COLUMN "watched_at" DROP NOT NULL;
+        ALTER TABLE "entries" ADD COLUMN IF NOT EXISTS "logged_at" timestamp;
+        UPDATE "entries"
+        SET "logged_at" = CASE
+            WHEN "is_watching" IS FALSE
+                 AND "completed_at" IS NOT NULL
+                 AND "completed_at" > "created_at" + INTERVAL '2 seconds'
+            THEN LEAST("completed_at", NOW())
+            ELSE LEAST(COALESCE("created_at", "watched_at", NOW()), NOW())
+        END
+        WHERE "logged_at" IS NULL;
+        ALTER TABLE "entries" ALTER COLUMN "logged_at" SET DEFAULT now();
+        ALTER TABLE "entries" ALTER COLUMN "logged_at" SET NOT NULL;
+        CREATE INDEX IF NOT EXISTS "entries_logged_at_idx" ON "entries" ("logged_at");
+        CREATE INDEX IF NOT EXISTS "entries_completed_at_idx" ON "entries" ("completed_at");
+        CREATE INDEX IF NOT EXISTS "entries_user_logged_idx" ON "entries" ("user_id", "logged_at");
 
         CREATE TABLE IF NOT EXISTS "episode_watches" (
             "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -94,6 +116,9 @@ try {
         );
         CREATE INDEX IF NOT EXISTS "entry_watch_buddies_entry_id_idx" ON "entry_watch_buddies"("entry_id");
         CREATE INDEX IF NOT EXISTS "entry_watch_buddies_user_id_idx" ON "entry_watch_buddies"("user_id");
+        CREATE UNIQUE INDEX IF NOT EXISTS "notifications_year_review_campaign_unique_idx"
+            ON "notifications" ("user_id", (("content"->>'campaignKey')))
+            WHERE "type" = 'YEAR_REVIEW' AND ("content"->>'campaignKey') IS NOT NULL;
     `);
     console.log('✅ Schema columns verified');
 } catch (schemaErr) {

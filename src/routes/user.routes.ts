@@ -132,6 +132,24 @@ router.put('/me', authMiddleware, async (req: Request, res: Response, next: Next
         const userId = req.user!.userId;
         const { displayName, bio, location, isPrivate, privacyLevel, showWatchEntries, showCurrentlyWatching, showWatchlist, showRankings, notifyFollowingActivity, preferences, hasCompletedOnboarding } = req.body;
 
+        let mergedPreferences = preferences;
+        if (preferences !== undefined && typeof preferences === 'object' && preferences !== null) {
+            const [currentUserRow] = await db
+                .select({ preferences: users.preferences })
+                .from(users)
+                .where(eq(users.id, userId))
+                .limit(1);
+            const existingPrefs = (currentUserRow?.preferences as Record<string, any>) || {};
+            mergedPreferences = {
+                ...existingPrefs,
+                ...preferences,
+                dismissedAnnouncements: {
+                    ...(existingPrefs.dismissedAnnouncements || {}),
+                    ...((preferences as Record<string, any>).dismissedAnnouncements || {}),
+                },
+            };
+        }
+
         if (displayName !== undefined && String(displayName).trim().length > 50) {
             res.status(400).json({ error: 'Display name cannot exceed 50 characters' });
             return;
@@ -160,7 +178,7 @@ router.put('/me', authMiddleware, async (req: Request, res: Response, next: Next
                 ...(showWatchlist !== undefined && { showWatchlist }),
                 ...(showRankings !== undefined && { showRankings }),
                 ...(notifyFollowingActivity !== undefined && { notifyFollowingActivity }),
-                ...(preferences !== undefined && { preferences }),
+                ...(mergedPreferences !== undefined && { preferences: mergedPreferences }),
                 ...(hasCompletedOnboarding !== undefined && { hasCompletedOnboarding: Boolean(hasCompletedOnboarding) }),
                 updatedAt: new Date(),
             })
@@ -226,10 +244,28 @@ router.put('/me/preferences', authMiddleware, async (req: Request, res: Response
         const userId = req.user!.userId;
         const { preferences, hasCompletedOnboarding = true } = req.body;
 
+        let mergedPreferences = preferences;
+        if (preferences !== undefined && typeof preferences === 'object' && preferences !== null) {
+            const [currentUserRow] = await db
+                .select({ preferences: users.preferences })
+                .from(users)
+                .where(eq(users.id, userId))
+                .limit(1);
+            const existingPrefs = (currentUserRow?.preferences as Record<string, any>) || {};
+            mergedPreferences = {
+                ...existingPrefs,
+                ...preferences,
+                dismissedAnnouncements: {
+                    ...(existingPrefs.dismissedAnnouncements || {}),
+                    ...((preferences as Record<string, any>).dismissedAnnouncements || {}),
+                },
+            };
+        }
+
         const [user] = await db
             .update(users)
             .set({
-                ...(preferences !== undefined && { preferences }),
+                ...(mergedPreferences !== undefined && { preferences: mergedPreferences }),
                 hasCompletedOnboarding: Boolean(hasCompletedOnboarding),
                 updatedAt: new Date(),
             })
@@ -247,6 +283,63 @@ router.put('/me/preferences', authMiddleware, async (req: Request, res: Response
         res.json({
             success: true,
             user,
+        });
+    } catch (error) {
+        next(error);
+    }
+});
+
+/**
+ * @openapi
+ * /api/v1/users/me/announcements/dismiss:
+ *   post:
+ *     tags: [User]
+ *     summary: Persist dismissal of a one-time announcement banner across devices
+ *     security:
+ *       - bearerAuth: []
+ */
+router.post('/me/announcements/dismiss', authMiddleware, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const userId = req.user!.userId;
+        const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+
+        if (!key || key.length > 80 || !/^[a-zA-Z0-9_-]+$/.test(key)) {
+            res.status(400).json({ error: 'Valid announcement key is required' });
+            return;
+        }
+
+        const [currentUserRow] = await db
+            .select({ preferences: users.preferences })
+            .from(users)
+            .where(eq(users.id, userId))
+            .limit(1);
+
+        const existingPrefs = (currentUserRow?.preferences as Record<string, any>) || {};
+        const updatedPrefs = {
+            ...existingPrefs,
+            dismissedAnnouncements: {
+                ...(existingPrefs.dismissedAnnouncements || {}),
+                [key]: true,
+            },
+        };
+
+        const [user] = await db
+            .update(users)
+            .set({
+                preferences: updatedPrefs,
+                updatedAt: new Date(),
+            })
+            .where(eq(users.id, userId))
+            .returning({
+                id: users.id,
+                preferences: users.preferences,
+            });
+
+        invalidateUserCaches(userId);
+
+        res.json({
+            success: true,
+            preferences: user?.preferences ?? updatedPrefs,
         });
     } catch (error) {
         next(error);

@@ -502,4 +502,44 @@ router.get('/trending/:mediaType/:timeWindow', optionalAuthMiddleware, cacheHead
     }
 });
 
+/**
+ * Strictly scoped TMDb poster proxy with CORS headers so Web Canvas Story/Post image export
+ * can render posters cleanly without browser canvas tainting.
+ */
+router.get('/poster-proxy', cacheHeader(86400, 3600), async (req: Request, res: Response): Promise<void> => {
+    try {
+        const rawPath = String(req.query.path || '').trim();
+        const rawSize = String(req.query.size || 'w342').trim();
+
+        const allowedSizes = new Set(['w92', 'w185', 'w342', 'w500', 'w780']);
+        if (!allowedSizes.has(rawSize)) {
+            res.status(400).json({ error: 'Invalid poster size' });
+            return;
+        }
+
+        const normalizedPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+        if (!/^\/[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/i.test(normalizedPath)) {
+            res.status(400).json({ error: 'Invalid poster path' });
+            return;
+        }
+
+        const upstream = await fetch(`https://image.tmdb.org/t/p/${rawSize}${normalizedPath}`);
+        if (!upstream.ok) {
+            res.status(upstream.status).end();
+            return;
+        }
+
+        const contentType = upstream.headers.get('content-type') || 'image/jpeg';
+        const arrayBuf = await upstream.arrayBuffer();
+
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.send(Buffer.from(arrayBuf));
+    } catch (error) {
+        console.error('Poster proxy error:', error);
+        res.status(502).json({ error: 'Failed to load poster' });
+    }
+});
+
 export default router;

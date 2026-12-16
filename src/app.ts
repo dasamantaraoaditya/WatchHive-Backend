@@ -37,8 +37,12 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 
-// Trust reverse proxy (Railway, load balancers) so client IPs are accurately resolved for rate limiting
-app.set('trust proxy', 1);
+// Trust reverse proxy hops (Railway Hikari edge + internal router) so req.ip resolves to the real client IP
+// instead of grouping all users behind a shared edge POP IP into one rate-limit bucket.
+const trustProxySetting = process.env.TRUST_PROXY_HOPS
+    ? parseInt(process.env.TRUST_PROXY_HOPS, 10)
+    : 2;
+app.set('trust proxy', Number.isNaN(trustProxySetting) ? 2 : trustProxySetting);
 
 // Swagger Documentation
 app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec));

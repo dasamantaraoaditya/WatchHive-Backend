@@ -35,7 +35,7 @@ export function getAppVersionConfig(platform: 'ios' | 'android') {
         : (process.env.APP_STORE_URL_ANDROID || 'https://play.google.com/store/apps/details?id=com.watchhive.watchhive_mobile');
 
     const releaseNotes = process.env.APP_RELEASE_NOTES ||
-        '• Honey Level Badges & Daily Watch Streak tracking\n• Performance optimizations and bug fixes\n• Enhanced movie and show details';
+        '• 2026 Year-End Review slideshow & Instagram Story sharing\n• Honey Level Badges & Daily Watch Streak tracking\n• Performance optimizations and bug fixes';
 
     return { latestVersion, minimumVersion, storeUrl, releaseNotes };
 }

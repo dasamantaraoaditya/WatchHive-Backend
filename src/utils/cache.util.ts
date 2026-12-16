@@ -64,9 +64,11 @@ export const userProfileCache = new MemoryCache<any>(3000);
 export const statsSummaryCache = new MemoryCache<any>(3000);
 export const mindlensCache = new MemoryCache<any>(2000);
 export const feedSuggestionsCache = new MemoryCache<any>(2000);
+export const feedNewsCache = new MemoryCache<any>(2000);
 export const smartSuggestContextCache = new MemoryCache<any>(2000);
 export const smartSuggestResultCache = new MemoryCache<any>(2000);
 export const tokenVersionCache = new MemoryCache<number>(5000);
+export const yearReviewCache = new MemoryCache<any>(2000);
 
 /**
  * Invalidate all cached data for a user on write events (entry created/updated/deleted, follow, etc.)
@@ -76,7 +78,9 @@ export function invalidateUserCaches(userId: string): void {
     statsSummaryCache.delete(userId);
     mindlensCache.delete(userId);
     feedSuggestionsCache.delete(userId);
+    feedNewsCache.delete(userId);
     smartSuggestContextCache.delete(userId);
     smartSuggestResultCache.deletePrefix(userId);
     tokenVersionCache.delete(userId);
+    yearReviewCache.deletePrefix(userId);
 }

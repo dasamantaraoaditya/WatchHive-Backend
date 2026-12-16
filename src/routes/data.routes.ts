@@ -55,12 +55,13 @@ async function fetchUserEntries(userId: string) {
             startedAt: entries.startedAt,
             completedAt: entries.completedAt,
             watchLocation: entries.watchLocation,
+            loggedAt: entries.loggedAt,
             createdAt: entries.createdAt,
             updatedAt: entries.updatedAt,
         })
         .from(entries)
         .where(eq(entries.userId, userId))
-        .orderBy(entries.watchedAt);
+        .orderBy(desc(entries.loggedAt));
 }
 
 async function fetchUserLists(userId: string) {
@@ -170,7 +171,7 @@ router.get('/export', authMiddleware, async (req: Request, res: Response): Promi
                 const headers = [
                     'id', 'tmdbId', 'title', 'type', 'watchedAt', 'rating', 'review',
                     'tags', 'isRewatch', 'isWatching', 'startedAt', 'completedAt',
-                    'watchLocation', 'inWatchlist', 'createdAt', 'updatedAt'
+                    'watchLocation', 'inWatchlist', 'loggedAt', 'createdAt', 'updatedAt'
                 ];
                 const rows = [
                     '# WATCH ENTRIES',
@@ -190,6 +191,7 @@ router.get('/export', authMiddleware, async (req: Request, res: Response): Promi
                         completedAt: toIsoSafe(e.completedAt) ?? '',
                         watchLocation: e.watchLocation ?? '',
                         inWatchlist: watchlistIds.has(e.tmdbId),
+                        loggedAt: toIsoSafe(e.loggedAt) ?? '',
                         createdAt: toIsoSafe(e.createdAt) ?? '',
                         updatedAt: toIsoSafe(e.updatedAt) ?? '',
                     }))
@@ -233,6 +235,7 @@ router.get('/export', authMiddleware, async (req: Request, res: Response): Promi
                 watchedAt: toIsoSafe(e.watchedAt),
                 startedAt: toIsoSafe(e.startedAt),
                 completedAt: toIsoSafe(e.completedAt),
+                loggedAt: toIsoSafe(e.loggedAt),
                 createdAt: toIsoSafe(e.createdAt),
                 updatedAt: toIsoSafe(e.updatedAt),
             }));
@@ -773,6 +776,12 @@ router.post('/import', authMiddleware, async (req: Request, res: Response): Prom
                         if (!isNaN(d.getTime())) parsedCompletedAt = d;
                     }
 
+                    let parsedLoggedAt: Date = new Date();
+                    if (item.loggedAt) {
+                        const d = new Date(item.loggedAt);
+                        if (!isNaN(d.getTime())) parsedLoggedAt = d;
+                    }
+
                     let tagList: string[] = [];
                     if (Array.isArray(item.tags)) {
                         tagList = item.tags.map(String).filter(Boolean);
@@ -797,6 +806,7 @@ router.post('/import', authMiddleware, async (req: Request, res: Response): Prom
                         isImported: true,
                         startedAt: parsedStartedAt,
                         completedAt: parsedCompletedAt,
+                        loggedAt: parsedLoggedAt,
                         watchLocation: item.watchLocation ? String(item.watchLocation) : null,
                     });
                     if (day) existingKeys.add(key);

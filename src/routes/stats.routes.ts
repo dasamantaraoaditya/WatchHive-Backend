@@ -1,10 +1,11 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../db/index.js';
-import { entries } from '../db/schema.js';
+import { entries, users, follows } from '../db/schema.js';
 import { eq, and, desc, sql, isNotNull } from 'drizzle-orm';
-import { authMiddleware } from '../middleware/auth.middleware.js';
+import { authMiddleware, optionalAuthMiddleware } from '../middleware/auth.middleware.js';
 import tmdbService from '../services/tmdb.service.js';
 import { TOP_GENRES, TopGenre, mapToTopGenres } from '../utils/genres.util.js';
+import { generateYearReview, verifyYearReviewShareToken } from '../services/year-review.service.js';
 
 const router = Router();
 
@@ -49,7 +50,7 @@ router.get('/detailed', authMiddleware, async (req: Request, res: Response): Pro
         if (days > 0) {
             const startDate = new Date();
             startDate.setDate(startDate.getDate() - days);
-            conditions.push(sql`COALESCE(${entries.watchedAt}, ${entries.createdAt}) >= ${startDate.toISOString()}`);
+            conditions.push(sql`COALESCE(${entries.watchedAt}, ${entries.loggedAt}, ${entries.createdAt}) >= ${startDate.toISOString()}`);
         }
 
         if (typeFilter) conditions.push(eq(entries.type, typeFilter as any));
@@ -100,6 +101,7 @@ router.get('/detailed', authMiddleware, async (req: Request, res: Response): Pro
                 title: entries.title,
                 type: entries.type,
                 watchedAt: entries.watchedAt,
+                loggedAt: entries.loggedAt,
                 createdAt: entries.createdAt,
                 tags: entries.tags,
                 rating: entries.rating,
@@ -107,7 +109,7 @@ router.get('/detailed', authMiddleware, async (req: Request, res: Response): Pro
             })
                 .from(entries)
                 .where(whereClause)
-                .orderBy(desc(sql`COALESCE(${entries.watchedAt}, ${entries.createdAt})`)),
+                .orderBy(desc(sql`COALESCE(${entries.watchedAt}, ${entries.loggedAt}, ${entries.createdAt})`)),
             db.select({
                 tags: entries.tags,
                 tmdbId: entries.tmdbId,
@@ -158,13 +160,13 @@ router.get('/detailed', authMiddleware, async (req: Request, res: Response): Pro
         }
 
         filteredEntries.forEach(e => {
-            const dateStr = (e.watchedAt ? new Date(e.watchedAt) : new Date(e.createdAt)).toISOString().split('T')[0];
+            const dateStr = (e.watchedAt ? new Date(e.watchedAt) : new Date(e.loggedAt || e.createdAt)).toISOString().split('T')[0];
             if (!timeSeriesMap.has(dateStr)) {
                 timeSeriesMap.set(dateStr, { count: 0, items: [] });
             }
             const data = timeSeriesMap.get(dateStr)!;
             data.count++;
-            data.items.push({ id: e.id, title: e.title, type: e.type, rating: e.rating, watchedAt: e.watchedAt });
+            data.items.push({ id: e.id, title: e.title, type: e.type, rating: e.rating, watchedAt: e.watchedAt, loggedAt: e.loggedAt });
         });
 
         const timeSeries = Array.from(timeSeriesMap.entries())
@@ -227,6 +229,108 @@ router.get('/detailed', authMiddleware, async (req: Request, res: Response): Pro
     } catch (error) {
         console.error('Detailed stats error:', error);
         res.status(500).json({ error: 'Failed to fetch detailed statistics' });
+    }
+});
+
+/**
+ * @openapi
+ * /api/v1/stats/year-review:
+ *   get:
+ *     tags: [Stats]
+ *     summary: Get the Year-End Review slideshow & summary payload for the current user
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: year
+ *         schema:
+ *           type: integer
+ */
+router.get('/year-review', authMiddleware, async (req: Request, res: Response): Promise<void> => {
+    try {
+        const userId = (req as any).user.userId;
+        const yearParam = req.query.year ? parseInt(String(req.query.year), 10) : undefined;
+        const review = await generateYearReview(userId, yearParam, true);
+
+        if (!review) {
+            res.status(404).json({ error: 'User not found' });
+            return;
+        }
+
+        res.json(review);
+    } catch (error) {
+        console.error('Year-End Review error:', error);
+        res.status(500).json({ error: 'Failed to generate Year-End Review' });
+    }
+});
+
+/**
+ * @openapi
+ * /api/v1/stats/year-review/public/{identifier}:
+ *   get:
+ *     tags: [Stats]
+ *     summary: Get a shared Year-End Review by username or userId (respects privacy settings or owner-issued share token)
+ */
+router.get('/year-review/public/:identifier', optionalAuthMiddleware, async (req: Request, res: Response): Promise<void> => {
+    try {
+        const { identifier } = req.params;
+        const yearParam = req.query.year ? parseInt(String(req.query.year), 10) : new Date().getUTCFullYear();
+        const token = typeof req.query.token === 'string' ? req.query.token : undefined;
+        const viewerId = (req as any).user?.userId as string | undefined;
+
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(identifier);
+        const [targetUser] = await db
+            .select({
+                id: users.id,
+                username: users.username,
+                isPrivate: users.isPrivate,
+                privacyLevel: users.privacyLevel,
+            })
+            .from(users)
+            .where(isUuid ? eq(users.id, identifier) : sql`LOWER(${users.username}) = LOWER(${identifier})`)
+            .limit(1);
+
+        if (!targetUser) {
+            res.status(404).json({ error: 'User not found' });
+            return;
+        }
+
+        const isOwner = viewerId === targetUser.id;
+        const hasValidToken = verifyYearReviewShareToken(targetUser.id, yearParam, token);
+
+        if (!isOwner && !hasValidToken) {
+            if (targetUser.privacyLevel === 'PRIVATE') {
+                res.status(403).json({ error: 'This Year-End Review is private.' });
+                return;
+            }
+            if (targetUser.privacyLevel === 'FOLLOWERS_ONLY' || targetUser.isPrivate) {
+                if (!viewerId) {
+                    res.status(403).json({ error: 'Sign in and follow this user to view their Year-End Review.' });
+                    return;
+                }
+                const [isFollowing] = await db
+                    .select({ id: follows.id })
+                    .from(follows)
+                    .where(and(eq(follows.followerId, viewerId), eq(follows.followingId, targetUser.id)))
+                    .limit(1);
+
+                if (!isFollowing) {
+                    res.status(403).json({ error: 'Only followers can view this Year-End Review.' });
+                    return;
+                }
+            }
+        }
+
+        const review = await generateYearReview(targetUser.id, yearParam, isOwner);
+        if (!review) {
+            res.status(404).json({ error: 'Year-End Review not found' });
+            return;
+        }
+
+        res.json(review);
+    } catch (error) {
+        console.error('Public Year-End Review error:', error);
+        res.status(500).json({ error: 'Failed to load shared Year-End Review' });
     }
 });
 

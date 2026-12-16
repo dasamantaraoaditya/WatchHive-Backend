@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express';
 import { authMiddleware } from '../middleware/auth.middleware.js';
 import { db } from '../db/index.js';
 import { entries, users, suggestions, listItems, lists } from '../db/schema.js';
-import { eq, desc, and, isNotNull, aliasedTable, count } from 'drizzle-orm';
+import { eq, desc, and, isNotNull, aliasedTable, count, sql } from 'drizzle-orm';
 import { resolveAvatarUrl } from '../utils/avatar.util.js';
 import { mindlensCache } from '../utils/cache.util.js';
 
@@ -714,7 +714,7 @@ function computeBehavioralTrails(allEntries: any[]) {
 }
 
 function parseEntryDateString(e: any): string {
-    const raw = e?.watchedAt || e?.createdAt;
+    const raw = e?.watchedAt || e?.loggedAt || e?.createdAt;
     if (!raw) return new Date().toISOString().split('T')[0];
     const d = new Date(raw);
     return isNaN(d.getTime()) ? new Date().toISOString().split('T')[0] : d.toISOString().split('T')[0];
@@ -899,6 +899,7 @@ router.get('/insights', authMiddleware, async (req: Request, res: Response): Pro
                     title: entries.title,
                     type: entries.type,
                     watchedAt: entries.watchedAt,
+                    loggedAt: entries.loggedAt,
                     createdAt: entries.createdAt,
                     tags: entries.tags,
                     rating: entries.rating,
@@ -908,7 +909,7 @@ router.get('/insights', authMiddleware, async (req: Request, res: Response): Pro
                 })
                 .from(entries)
                 .where(eq(entries.userId, userId))
-                .orderBy(desc(entries.watchedAt))
+                .orderBy(desc(sql`COALESCE(${entries.watchedAt}, ${entries.loggedAt}, ${entries.createdAt})`))
                 .limit(1000),
             computeSuggestionAnalytics(userId, 7.2)
         ]);

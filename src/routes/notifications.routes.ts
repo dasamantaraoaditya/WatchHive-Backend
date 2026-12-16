@@ -195,4 +195,52 @@ const handleReadAll = async (req: Request, res: Response) => {
 router.patch('/read-all', authMiddleware, handleReadAll);
 router.post('/read-all', authMiddleware, handleReadAll);
 
+/**
+ * @openapi
+ * /api/v1/notifications/broadcast/year-review:
+ *   post:
+ *     tags: [Notifications]
+ *     summary: Publish the one-time Year-End Review announcement notification (admin secret required)
+ */
+router.post('/broadcast/year-review', async (req: Request, res: Response): Promise<void> => {
+    try {
+        const expectedSecret = process.env.ADMIN_BROADCAST_SECRET || process.env.CRON_SECRET;
+        if (!expectedSecret) {
+            res.status(503).json({ error: 'Broadcast secret is not configured on this server.' });
+            return;
+        }
+
+        const headerSecret = req.headers['x-admin-secret'] as string | undefined;
+        const authHeader = req.headers.authorization;
+        const bearerSecret = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+        const providedSecret = headerSecret || bearerSecret;
+
+        if (!providedSecret || providedSecret !== expectedSecret) {
+            res.status(401).json({ error: 'Unauthorized broadcast request.' });
+            return;
+        }
+
+        const year = req.body?.year ? parseInt(String(req.body.year), 10) : new Date().getUTCFullYear();
+        const dryRun = Boolean(req.body?.dryRun);
+        const skipPush = Boolean(req.body?.skipPush);
+        const userIds = Array.isArray(req.body?.userIds)
+            ? req.body.userIds.map((id: unknown) => String(id).trim()).filter(Boolean)
+            : undefined;
+        const batchSize = req.body?.batchSize ? parseInt(String(req.body.batchSize), 10) : undefined;
+
+        const summary = await notificationService.broadcastYearReview({
+            year,
+            dryRun,
+            skipPush,
+            userIds,
+            batchSize,
+        });
+
+        res.json({ success: true, ...summary });
+    } catch (error) {
+        console.error('Error broadcasting Year-End Review notification:', error);
+        res.status(500).json({ error: 'Failed to broadcast Year-End Review notification' });
+    }
+});
+
 export default router;

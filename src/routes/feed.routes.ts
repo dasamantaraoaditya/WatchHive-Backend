@@ -5,7 +5,8 @@ import { eq, desc, sql, inArray, and, or, not, aliasedTable } from 'drizzle-orm'
 import { authMiddleware } from '../middleware/auth.middleware.js';
 import tmdbService from '../services/tmdb.service.js';
 import { formatUserWithAvatar } from '../utils/avatar.util.js';
-import { feedSuggestionsCache } from '../utils/cache.util.js';
+import { feedSuggestionsCache, feedNewsCache } from '../utils/cache.util.js';
+import feedNewsService, { FeedNewsFeedItem } from '../services/feed-news.service.js';
 
 const LANGUAGE_LABELS: Record<string, string> = {
     te: 'Telugu',
@@ -223,6 +224,7 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
             startedAt: entries.startedAt,
             completedAt: entries.completedAt,
             watchLocation: entries.watchLocation,
+            loggedAt: entries.loggedAt,
             createdAt: entries.createdAt,
             updatedAt: entries.updatedAt,
             posterPath: entries.posterPath,
@@ -266,13 +268,7 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
             )
             .orderBy(
                 desc(
-                    sql`CASE 
-                        WHEN ${entries.isWatching} IS FALSE 
-                             AND ${entries.completedAt} IS NOT NULL 
-                             AND (${entries.startedAt} IS NOT NULL OR ${entries.completedAt} > ${entries.createdAt} + INTERVAL '2 seconds')
-                        THEN ${entries.completedAt} 
-                        ELSE ${entries.createdAt} 
-                    END`
+                    sql`COALESCE(${entries.loggedAt}, ${entries.createdAt})`
                 )
             )
             .limit(limit)
@@ -291,10 +287,14 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
             return true;
         });
 
-        // Sort chronologically by post creation date, or completion date for completed watching updates.
+        // Sort chronologically by loggedAt timestamp (reflects initial log or completion from currently-watching).
         // Editing/updating an existing entry does NOT bump it to the top.
         const nowMs = Date.now();
         const getEffectiveActivityTime = (item: any): number => {
+            const loggedMs = item.loggedAt ? new Date(item.loggedAt).getTime() : 0;
+            if (loggedMs > 0 && !isNaN(loggedMs)) {
+                return loggedMs > nowMs ? nowMs : loggedMs;
+            }
             const createdMs = item.createdAt ? new Date(item.createdAt).getTime() : (item.watchedAt ? new Date(item.watchedAt).getTime() : nowMs);
             const completedMs = item.completedAt ? new Date(item.completedAt).getTime() : 0;
 
@@ -311,186 +311,200 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
             return getEffectiveActivityTime(b) - getEffectiveActivityTime(a);
         });
 
-        // 3. Advanced Suggestions Generation (WatchHive Movie Recommender)
+        // 3. Advanced Suggestions + Personalized Cinema/Show News (fetched concurrently, cache-first)
         let suggestions: any[] = [];
+        let newsItems: FeedNewsFeedItem[] = [];
 
         if (page > 1) {
             // Never block infinite scroll pagination on TMDb discovery
             suggestions = feedSuggestionsCache.get(userId) || [];
+            newsItems = (feedNewsCache.get(userId) as FeedNewsFeedItem[]) || [];
         } else {
             const cachedSuggestions = feedSuggestionsCache.get(userId);
-            if (cachedSuggestions) {
-                suggestions = cachedSuggestions;
-            } else {
-                try {
-                    // Fetch recent entries, preferences, and logged entries concurrently
-                    const [userRecentEntries, userRecordRows, userLoggedEntries] = await Promise.all([
-                        db
-                            .select({
-                                id: entries.id,
-                                tmdbId: entries.tmdbId,
-                                title: entries.title,
-                                type: entries.type,
-                            })
-                            .from(entries)
-                            .where(eq(entries.userId, userId))
-                            .orderBy(desc(sql`COALESCE(${entries.updatedAt}, ${entries.completedAt}, ${entries.startedAt}, ${entries.createdAt}, ${entries.watchedAt})`))
-                            .limit(3),
-                        db
-                            .select({ preferences: users.preferences })
-                            .from(users)
-                            .where(eq(users.id, userId))
-                            .limit(1),
-                        db
-                            .select({ tmdbId: entries.tmdbId })
-                            .from(entries)
-                            .where(eq(entries.userId, userId))
-                    ]);
+            const cachedNews = feedNewsCache.get(userId) as FeedNewsFeedItem[] | undefined;
 
-                    const userPrefs = (userRecordRows[0]?.preferences as any) || {};
-                    const prefLanguages: string[] = Array.isArray(userPrefs.languages) ? userPrefs.languages : [];
-                    const prefGenres: string[] = Array.isArray(userPrefs.genres) ? userPrefs.genres : [];
+            const suggestionsTask: Promise<any[]> = cachedSuggestions
+                ? Promise.resolve(cachedSuggestions)
+                : (async () => {
+                    try {
+                        // Fetch recent entries, preferences, and logged entries concurrently
+                        const [userRecentEntries, userRecordRows, userLoggedEntries] = await Promise.all([
+                            db
+                                .select({
+                                    id: entries.id,
+                                    tmdbId: entries.tmdbId,
+                                    title: entries.title,
+                                    type: entries.type,
+                                })
+                                .from(entries)
+                                .where(eq(entries.userId, userId))
+                                .orderBy(desc(sql`COALESCE(${entries.updatedAt}, ${entries.completedAt}, ${entries.startedAt}, ${entries.createdAt}, ${entries.watchedAt})`))
+                                .limit(3),
+                            db
+                                .select({ preferences: users.preferences })
+                                .from(users)
+                                .where(eq(users.id, userId))
+                                .limit(1),
+                            db
+                                .select({ tmdbId: entries.tmdbId })
+                                .from(entries)
+                                .where(eq(entries.userId, userId))
+                        ]);
 
-                    // Build TMDB requests to run concurrently via Promise.allSettled
-                    const fetchTasks: Promise<any[]>[] = [];
+                        const userPrefs = (userRecordRows[0]?.preferences as any) || {};
+                        const prefLanguages: string[] = Array.isArray(userPrefs.languages) ? userPrefs.languages : [];
+                        const prefGenres: string[] = Array.isArray(userPrefs.genres) ? userPrefs.genres : [];
 
-                    // Contextual recommendations
-                    if (userRecentEntries.length > 0) {
-                        const primaryEntry = userRecentEntries[0];
-                        fetchTasks.push(
-                            (primaryEntry.type === 'TV_SHOW'
-                                ? tmdbService.getTVShowRecommendations(primaryEntry.tmdbId)
-                                : tmdbService.getMovieRecommendations(primaryEntry.tmdbId)
-                            ).then((recs: any) =>
-                                recs?.results?.map((r: any) => ({
-                                    ...r,
-                                    reason: `Because you watched ${primaryEntry.title}`
-                                })) || []
-                            ).catch(() => [])
-                        );
+                        // Build TMDB requests to run concurrently via Promise.allSettled
+                        const fetchTasks: Promise<any[]>[] = [];
 
-                        if (userRecentEntries.length > 1) {
-                            const secondaryEntry = userRecentEntries[1];
+                        // Contextual recommendations
+                        if (userRecentEntries.length > 0) {
+                            const primaryEntry = userRecentEntries[0];
                             fetchTasks.push(
-                                (secondaryEntry.type === 'TV_SHOW'
-                                    ? tmdbService.getTVShowRecommendations(secondaryEntry.tmdbId)
-                                    : tmdbService.getMovieRecommendations(secondaryEntry.tmdbId)
+                                (primaryEntry.type === 'TV_SHOW'
+                                    ? tmdbService.getTVShowRecommendations(primaryEntry.tmdbId)
+                                    : tmdbService.getMovieRecommendations(primaryEntry.tmdbId)
                                 ).then((recs: any) =>
                                     recs?.results?.map((r: any) => ({
                                         ...r,
-                                        reason: `Because you watched ${secondaryEntry.title}`
+                                        reason: `Because you watched ${primaryEntry.title}`
                                     })) || []
                                 ).catch(() => [])
                             );
+
+                            if (userRecentEntries.length > 1) {
+                                const secondaryEntry = userRecentEntries[1];
+                                fetchTasks.push(
+                                    (secondaryEntry.type === 'TV_SHOW'
+                                        ? tmdbService.getTVShowRecommendations(secondaryEntry.tmdbId)
+                                        : tmdbService.getMovieRecommendations(secondaryEntry.tmdbId)
+                                    ).then((recs: any) =>
+                                        recs?.results?.map((r: any) => ({
+                                            ...r,
+                                            reason: `Because you watched ${secondaryEntry.title}`
+                                        })) || []
+                                    ).catch(() => [])
+                                );
+                            }
                         }
-                    }
 
-                    // Language discovery
-                    for (const lang of prefLanguages.slice(0, 3)) {
-                        const cleanLang = String(lang).toLowerCase().trim();
-                        const label = LANGUAGE_LABELS[cleanLang] || cleanLang.toUpperCase();
-                        fetchTasks.push(
-                            tmdbService.discoverMedia({
-                                withOriginalLanguage: cleanLang,
-                                sortBy: 'popularity.desc',
-                                page: 1,
-                            }).then((res: any) =>
-                                res?.results?.slice(0, 4).map((r: any) => ({
-                                    ...r,
-                                    reason: `Trending in ${label}`,
-                                })) || []
-                            ).catch(() => [])
-                        );
-                    }
-
-                    // Genre discovery
-                    for (const genreName of prefGenres.slice(0, 3)) {
-                        const cleanGenre = String(genreName).toLowerCase().trim();
-                        const genreId = GENRE_MAP[cleanGenre] || (userPrefs.genreIds && userPrefs.genreIds[0]);
-                        if (genreId) {
+                        // Language discovery
+                        for (const lang of prefLanguages.slice(0, 3)) {
+                            const cleanLang = String(lang).toLowerCase().trim();
+                            const label = LANGUAGE_LABELS[cleanLang] || cleanLang.toUpperCase();
                             fetchTasks.push(
                                 tmdbService.discoverMedia({
-                                    genreId,
+                                    withOriginalLanguage: cleanLang,
                                     sortBy: 'popularity.desc',
                                     page: 1,
                                 }).then((res: any) =>
                                     res?.results?.slice(0, 4).map((r: any) => ({
                                         ...r,
-                                        reason: `Top Pick in ${genreName}`,
+                                        reason: `Trending in ${label}`,
                                     })) || []
                                 ).catch(() => [])
                             );
                         }
-                    }
 
-                    // Global trending
-                    fetchTasks.push(
-                        tmdbService.getTrending('all', 'week').then((res: any) =>
-                            res?.results?.map((r: any) => ({
-                                ...r,
-                                reason: 'Trending this week'
-                            })) || []
-                        ).catch(() => [])
-                    );
-
-                    // Bound TMDB network wait time to 400ms to maintain sub-second feed delivery
-                    const timeoutPromise = new Promise<'TIMEOUT'>((resolve) => setTimeout(() => resolve('TIMEOUT'), 400));
-                    const raceResult = await Promise.race([Promise.allSettled(fetchTasks), timeoutPromise]);
-
-                    const userWatchedTmdbSet = new Set(userLoggedEntries.map(e => e.tmdbId));
-                    const seenIds = new Set<number>();
-
-                    const processCandidates = (rawCandidates: any[]) => {
-                        const results: any[] = [];
-                        for (const item of rawCandidates) {
-                            if (!item || !item.id) continue;
-                            if (userWatchedTmdbSet.has(item.id)) continue;
-                            if (seenIds.has(item.id)) continue;
-                            seenIds.add(item.id);
-                            results.push(item);
-                        }
-                        return results;
-                    };
-
-                    if (raceResult !== 'TIMEOUT') {
-                        const rawCandidates: any[] = [];
-                        for (const res of raceResult) {
-                            if (res.status === 'fulfilled' && Array.isArray(res.value)) {
-                                rawCandidates.push(...res.value);
+                        // Genre discovery
+                        for (const genreName of prefGenres.slice(0, 3)) {
+                            const cleanGenre = String(genreName).toLowerCase().trim();
+                            const genreId = GENRE_MAP[cleanGenre] || (userPrefs.genreIds && userPrefs.genreIds[0]);
+                            if (genreId) {
+                                fetchTasks.push(
+                                    tmdbService.discoverMedia({
+                                        genreId,
+                                        sortBy: 'popularity.desc',
+                                        page: 1,
+                                    }).then((res: any) =>
+                                        res?.results?.slice(0, 4).map((r: any) => ({
+                                            ...r,
+                                            reason: `Top Pick in ${genreName}`,
+                                        })) || []
+                                    ).catch(() => [])
+                                );
                             }
                         }
-                        suggestions = processCandidates(rawCandidates);
-                        feedSuggestionsCache.set(userId, suggestions, 15 * 60 * 1000); // 15m in-memory cache
-                    } else {
-                        // Fast fallback: use memory cached global trending immediately
-                        if (globalTrendingFallbackCache && globalTrendingFallbackCache.expiresAt > Date.now()) {
-                            suggestions = globalTrendingFallbackCache.data;
-                        } else {
-                            const fallback = await tmdbService.getTrending('all', 'week').catch(() => null);
-                            const fallbackItems = (fallback?.results || []).map((r: any) => ({ ...r, reason: "Trending Now" }));
-                            suggestions = processCandidates(fallbackItems);
-                            globalTrendingFallbackCache = { data: suggestions, expiresAt: Date.now() + 60 * 60 * 1000 };
-                        }
 
-                        // Complete personalization in the background for subsequent requests
-                        Promise.allSettled(fetchTasks).then((tasks) => {
-                            const bgCandidates: any[] = [];
-                            for (const res of tasks) {
+                        // Global trending
+                        fetchTasks.push(
+                            tmdbService.getTrending('all', 'week').then((res: any) =>
+                                res?.results?.map((r: any) => ({
+                                    ...r,
+                                    reason: 'Trending this week'
+                                })) || []
+                            ).catch(() => [])
+                        );
+
+                        // Bound TMDB network wait time to 400ms to maintain sub-second feed delivery
+                        const timeoutPromise = new Promise<'TIMEOUT'>((resolve) => setTimeout(() => resolve('TIMEOUT'), 400));
+                        const raceResult = await Promise.race([Promise.allSettled(fetchTasks), timeoutPromise]);
+
+                        const userWatchedTmdbSet = new Set(userLoggedEntries.map(e => e.tmdbId));
+                        const seenIds = new Set<number>();
+
+                        const processCandidates = (rawCandidates: any[]) => {
+                            const results: any[] = [];
+                            for (const item of rawCandidates) {
+                                if (!item || !item.id) continue;
+                                if (userWatchedTmdbSet.has(item.id)) continue;
+                                if (seenIds.has(item.id)) continue;
+                                seenIds.add(item.id);
+                                results.push(item);
+                            }
+                            return results;
+                        };
+
+                        if (raceResult !== 'TIMEOUT') {
+                            const rawCandidates: any[] = [];
+                            for (const res of raceResult) {
                                 if (res.status === 'fulfilled' && Array.isArray(res.value)) {
-                                    bgCandidates.push(...res.value);
+                                    rawCandidates.push(...res.value);
                                 }
                             }
-                            const bgSuggestions = processCandidates(bgCandidates);
-                            if (bgSuggestions.length > 0) {
-                                feedSuggestionsCache.set(userId, bgSuggestions, 15 * 60 * 1000);
+                            const built = processCandidates(rawCandidates);
+                            feedSuggestionsCache.set(userId, built, 15 * 60 * 1000); // 15m in-memory cache
+                            return built;
+                        } else {
+                            // Fast fallback: use memory cached global trending immediately
+                            let fastFallback: any[];
+                            if (globalTrendingFallbackCache && globalTrendingFallbackCache.expiresAt > Date.now()) {
+                                fastFallback = globalTrendingFallbackCache.data;
+                            } else {
+                                const fallback = await tmdbService.getTrending('all', 'week').catch(() => null);
+                                const fallbackItems = (fallback?.results || []).map((r: any) => ({ ...r, reason: "Trending Now" }));
+                                fastFallback = processCandidates(fallbackItems);
+                                globalTrendingFallbackCache = { data: fastFallback, expiresAt: Date.now() + 60 * 60 * 1000 };
                             }
-                        }).catch(() => {});
+
+                            // Complete personalization in the background for subsequent requests
+                            Promise.allSettled(fetchTasks).then((tasks) => {
+                                const bgCandidates: any[] = [];
+                                for (const res of tasks) {
+                                    if (res.status === 'fulfilled' && Array.isArray(res.value)) {
+                                        bgCandidates.push(...res.value);
+                                    }
+                                }
+                                const bgSuggestions = processCandidates(bgCandidates);
+                                if (bgSuggestions.length > 0) {
+                                    feedSuggestionsCache.set(userId, bgSuggestions, 15 * 60 * 1000);
+                                }
+                            }).catch(() => {});
+
+                            return fastFallback;
+                        }
+                    } catch (err) {
+                        console.error('Failed to fetch advanced suggestions', err);
+                        return globalTrendingFallbackCache?.data || [];
                     }
-                } catch (err) {
-                    console.error('Failed to fetch advanced suggestions', err);
-                    suggestions = globalTrendingFallbackCache?.data || [];
-                }
-            }
+                })();
+
+            const newsTask: Promise<FeedNewsFeedItem[]> = cachedNews
+                ? Promise.resolve(cachedNews)
+                : feedNewsService.getPersonalizedNews(userId).catch(() => []);
+
+            [suggestions, newsItems] = await Promise.all([suggestionsTask, newsTask]);
         }
 
         // Pre-fetch watched status for candidate entry items on this page
@@ -515,7 +529,6 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
         // 4. Mix Content Strategy
         const TARGET_PAGE_FEED_SIZE = 12;
         const feedItems: any[] = [];
-        let suggestionIndex = (page - 1) * 3;
 
         const feedEntryIds = (sortedEntries as any[]).map(e => e.id).filter((id): id is string => typeof id === 'string');
         const feedBuddiesMap: Record<string, Array<{ id: string; username: string; displayName: string | null; profilePictureUrl: string | null }>> = {};
@@ -562,14 +575,17 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
             if (sanitizedEntry.updatedAt && new Date(sanitizedEntry.updatedAt).getTime() > nowTime) {
                 sanitizedEntry.updatedAt = sanitizedEntry.createdAt && new Date(sanitizedEntry.createdAt).getTime() <= nowTime ? sanitizedEntry.createdAt : now;
             }
+            if (sanitizedEntry.loggedAt && new Date(sanitizedEntry.loggedAt).getTime() > nowTime) {
+                sanitizedEntry.loggedAt = sanitizedEntry.createdAt && new Date(sanitizedEntry.createdAt).getTime() <= nowTime ? sanitizedEntry.createdAt : now;
+            }
 
             const isCompletedWatchingUpdate = !sanitizedEntry.isWatching &&
                 sanitizedEntry.completedAt &&
                 (sanitizedEntry.startedAt || (sanitizedEntry.createdAt && new Date(sanitizedEntry.completedAt).getTime() - new Date(sanitizedEntry.createdAt).getTime() > 2000));
 
-            const rawTimestamp = isCompletedWatchingUpdate
+            const rawTimestamp = sanitizedEntry.loggedAt || (isCompletedWatchingUpdate
                 ? sanitizedEntry.completedAt
-                : (sanitizedEntry.createdAt || sanitizedEntry.watchedAt);
+                : (sanitizedEntry.createdAt || sanitizedEntry.watchedAt));
             const parsedTs = rawTimestamp ? new Date(rawTimestamp) : now;
             const safeTimestamp = !isNaN(parsedTs.getTime()) && parsedTs.getTime() > nowTime ? now : parsedTs;
 
@@ -592,69 +608,137 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
         });
 
         if (mappedEntries.length === 0 && page === 1) {
-            // New user with 0 entries & 0 follows: Show full discovery suggestions
-            suggestions.slice(0, TARGET_PAGE_FEED_SIZE).forEach((item, idx) => {
-                feedItems.push({
-                    type: 'SUGGESTION',
-                    id: `suggestion-${item.id}-${page}-${idx}`,
-                    timestamp: new Date(),
-                    data: {
-                        ...item,
-                        isWatched: false
-                    },
-                    reason: item.reason || "Trending on WatchHive"
-                });
-            });
-        } else {
-            // User has entries (1 or more)
-            // When there are few entries (<= 3), interleave after every entry.
-            // When there are many entries (> 3), interleave every 3 entries.
-            const interleaveInterval = mappedEntries.length <= 3 ? 1 : 3;
+            // New user with 0 entries & 0 follows: Balanced discovery mix (never flood)
+            const MAX_EMPTY_NEWS = 4;
+            const MAX_EMPTY_SUGGESTIONS = 6;
+            const seenTmdbIds = new Set<number>();
+            let nIdx = 0;
+            let sIdx = 0;
+            let addedNews = 0;
+            let addedSuggs = 0;
 
-            for (let i = 0; i < mappedEntries.length; i++) {
-                feedItems.push(mappedEntries[i]);
-
-                if ((i + 1) % interleaveInterval === 0 && suggestions.length > 0) {
-                    const sugg = suggestions[suggestionIndex % suggestions.length];
-                    if (sugg) {
+            while (feedItems.length < TARGET_PAGE_FEED_SIZE && (
+                (addedNews < MAX_EMPTY_NEWS && nIdx < newsItems.length) ||
+                (addedSuggs < MAX_EMPTY_SUGGESTIONS && sIdx < suggestions.length)
+            )) {
+                // Lead with personalized/trending suggestions, interleave news cleanly
+                if (addedSuggs < MAX_EMPTY_SUGGESTIONS && sIdx < suggestions.length) {
+                    const item = suggestions[sIdx++];
+                    if (item && !seenTmdbIds.has(item.id)) {
+                        seenTmdbIds.add(item.id);
                         feedItems.push({
                             type: 'SUGGESTION',
-                            id: `suggestion-${sugg.id}-${page}-${i}`,
-                            timestamp: mappedEntries[i].timestamp || new Date(),
+                            id: `suggestion-${item.id}-${page}-${sIdx}`,
+                            timestamp: new Date(),
+                            data: {
+                                ...item,
+                                isWatched: false
+                            },
+                            reason: item.reason || "Trending on WatchHive"
+                        });
+                        addedSuggs++;
+                    }
+                }
+
+                if (feedItems.length >= TARGET_PAGE_FEED_SIZE) break;
+
+                if (addedNews < MAX_EMPTY_NEWS && nIdx < newsItems.length) {
+                    const news = newsItems[nIdx++];
+                    if (news && !seenTmdbIds.has(news.data.tmdbId)) {
+                        seenTmdbIds.add(news.data.tmdbId);
+                        feedItems.push({
+                            ...news,
+                            id: `${news.id}-p${page}-${nIdx}`,
+                        });
+                        addedNews++;
+                    }
+                }
+            }
+        } else {
+            // User has activity posts: prioritize friends' & personal activity posts at the top,
+            // and conservatively interleave alternating NEWS & SUGGESTION cards (max 2 each per page).
+            const MAX_NEWS_PER_PAGE = 2;
+            const MAX_SUGGESTIONS_PER_PAGE = 2;
+            const seenEditorialTmdbIds = new Set<number>();
+            let addedNews = 0;
+            let addedSuggs = 0;
+            let newsCursor = newsItems.length > 0 ? ((page - 1) * MAX_NEWS_PER_PAGE) % newsItems.length : 0;
+            let suggCursor = suggestions.length > 0 ? ((page - 1) * MAX_SUGGESTIONS_PER_PAGE) % suggestions.length : 0;
+            let newsAttempts = 0;
+            let suggAttempts = 0;
+
+            const takeNextNews = (anchorTimestamp?: Date): FeedNewsFeedItem | null => {
+                if (addedNews >= MAX_NEWS_PER_PAGE || newsItems.length === 0) return null;
+                while (newsAttempts < newsItems.length) {
+                    const candidate = newsItems[newsCursor % newsItems.length];
+                    newsCursor++;
+                    newsAttempts++;
+                    if (candidate && !seenEditorialTmdbIds.has(candidate.data.tmdbId)) {
+                        seenEditorialTmdbIds.add(candidate.data.tmdbId);
+                        addedNews++;
+                        return {
+                            ...candidate,
+                            id: `${candidate.id}-p${page}`,
+                            timestamp: anchorTimestamp || candidate.timestamp || new Date(),
+                        };
+                    }
+                }
+                return null;
+            };
+
+            const takeNextSuggestion = (anchorTimestamp?: Date): any | null => {
+                if (addedSuggs >= MAX_SUGGESTIONS_PER_PAGE || suggestions.length === 0) return null;
+                while (suggAttempts < suggestions.length) {
+                    const sugg = suggestions[suggCursor % suggestions.length];
+                    suggCursor++;
+                    suggAttempts++;
+                    if (sugg && !seenEditorialTmdbIds.has(sugg.id)) {
+                        seenEditorialTmdbIds.add(sugg.id);
+                        addedSuggs++;
+                        return {
+                            type: 'SUGGESTION',
+                            id: `suggestion-${sugg.id}-p${page}-${suggAttempts}`,
+                            timestamp: anchorTimestamp || new Date(),
                             data: {
                                 ...sugg,
                                 isWatched: false
                             },
                             reason: sugg.reason || "Trending Now"
-                        });
-                        suggestionIndex++;
+                        };
+                    }
+                }
+                return null;
+            };
+
+            const interleaveInterval = mappedEntries.length <= 3 ? 2 : 3;
+            let preferNewsNext = true;
+
+            for (let i = 0; i < mappedEntries.length; i++) {
+                feedItems.push(mappedEntries[i]);
+
+                if ((i + 1) % interleaveInterval === 0) {
+                    const anchorTs = mappedEntries[i].timestamp || new Date();
+                    const picked: any = preferNewsNext
+                        ? (takeNextNews(anchorTs) || takeNextSuggestion(anchorTs))
+                        : (takeNextSuggestion(anchorTs) || takeNextNews(anchorTs));
+
+                    if (picked) {
+                        feedItems.push(picked);
+                        preferNewsNext = picked.type !== 'NEWS';
                     }
                 }
             }
 
-            // On page 1, if feed has fewer items than TARGET_PAGE_FEED_SIZE (e.g. user logged only 1 movie),
-            // fill remaining slots with recommender suggestions!
-            if (page === 1 && suggestions.length > 0) {
-                let padCount = 0;
-                while (feedItems.length < TARGET_PAGE_FEED_SIZE && padCount < suggestions.length) {
-                    const sugg = suggestions[suggestionIndex % suggestions.length];
-                    if (sugg) {
-                        const alreadyInFeed = feedItems.some(f => f.type === 'SUGGESTION' && f.data?.id === sugg.id);
-                        if (!alreadyInFeed) {
-                            feedItems.push({
-                                type: 'SUGGESTION',
-                                id: `suggestion-${sugg.id}-${page}-pad-${padCount}`,
-                                timestamp: new Date(),
-                                data: {
-                                    ...sugg,
-                                    isWatched: false
-                                },
-                                reason: sugg.reason || "Trending Now"
-                            });
-                        }
-                    }
-                    suggestionIndex++;
-                    padCount++;
+            // On page 1, if user only has 1-3 entries, append up to the remaining conservative cap
+            // (max 2 news + 2 suggestions total, alternating) without flooding the feed.
+            if (page === 1 && mappedEntries.length <= 3) {
+                while (addedNews < MAX_NEWS_PER_PAGE || addedSuggs < MAX_SUGGESTIONS_PER_PAGE) {
+                    const picked: any = preferNewsNext
+                        ? (takeNextNews() || takeNextSuggestion())
+                        : (takeNextSuggestion() || takeNextNews());
+                    if (!picked) break;
+                    feedItems.push(picked);
+                    preferNewsNext = picked.type !== 'NEWS';
                 }
             }
         }
