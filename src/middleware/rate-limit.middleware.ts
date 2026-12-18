@@ -1,6 +1,7 @@
 import net from 'node:net';
 import type { Request } from 'express';
 import rateLimit from 'express-rate-limit';
+import { inspectAccessTokenForRateLimit } from '../utils/jwt.util.js';
 
 function stripPortAndPrefix(raw: string): string {
     let val = raw.trim();
@@ -79,18 +80,52 @@ export function resolveRateLimitIp(req: Request): string {
     return reqIp || stripPortAndPrefix(req.socket?.remoteAddress || '') || 'unknown';
 }
 
+export function extractAccessTokenFromRequest(req: Request): string {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+        return authHeader.slice(7).trim();
+    }
+    const cookieToken = req.cookies?.jwt_access || req.cookies?.accessToken;
+    return typeof cookieToken === 'string' ? cookieToken.trim() : '';
+}
+
+/**
+ * Resolves the rate-limit bucket key for `/api/v1/*`:
+ * - Valid non-expired JWTs are keyed per user (`user:<id>`) so shared IPs/NAT/edges
+ *   never lock out unrelated users.
+ * - Expired signed JWTs and malformed/invalid JWTs are isolated from both healthy
+ *   signed-in sessions (`user:<id>`) and anonymous login traffic (`anon:<ip>`).
+ */
+export function resolveApiRateLimitKey(req: Request): string {
+    const ip = resolveRateLimitIp(req);
+    const token = extractAccessTokenFromRequest(req);
+    if (token) {
+        const identity = inspectAccessTokenForRateLimit(token);
+        if (identity) {
+            return identity.expired
+                ? `expired-user:${identity.userId}:${ip}`
+                : `user:${identity.userId}`;
+        }
+        return `invalid-token:${ip}`;
+    }
+    return `anon:${ip}`;
+}
+
 /**
  * General API Rate Limiter
- * Allows 1500 requests per 15 minutes window per resolved client IP.
+ * Allows 1500 requests per 15 minutes window per resolved user/IP bucket.
  */
 export const apiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
     limit: 1500,
-    keyGenerator: resolveRateLimitIp,
+    keyGenerator: resolveApiRateLimitKey,
     validate: { xForwardedForHeader: false },
     standardHeaders: 'draft-7',
     legacyHeaders: false,
-    skip: () => process.env.NODE_ENV !== 'production',
+    skip: (req) =>
+        process.env.NODE_ENV !== 'production' ||
+        req.method === 'OPTIONS' ||
+        req.path === '/health',
     message: {
         error: 'Too many requests from this IP, please try again after 15 minutes.',
     },
