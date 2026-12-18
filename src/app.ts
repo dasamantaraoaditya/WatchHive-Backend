@@ -204,7 +204,7 @@ import { checkDbHealth } from './db/index.js';
  *                   type: string
  *                   example: production
  */
-app.get('/health', async (_req, res) => {
+const healthHandler = async (_req: express.Request, res: express.Response) => {
     const isDbHealthy = await checkDbHealth(4000);
     const isEmailConfigured = emailService.isConfigured();
     const cleanStr = (s?: string) => (s ? s.trim().replace(/^["']|["']$/g, '') : '');
@@ -219,7 +219,10 @@ app.get('/health', async (_req, res) => {
         emailFrom: config.email.from,
         environment: config.nodeEnv
     });
-});
+};
+
+app.get('/health', healthHandler);
+app.get('/api/v1/health', healthHandler);
 
 // Serve uploaded files statically
 if (config.nodeEnv === 'development') {
