@@ -1,40 +1,19 @@
-import { drizzle } from 'drizzle-orm/node-postgres';
-import pg from 'pg';
-import * as schema from './schema.js';
 import { config } from '../config.js';
-import { sql } from 'drizzle-orm';
+import { createManagedDbPool, sanitizePostgresUrl } from './pool-utils.js';
 
-const { Pool } = pg;
 // Required for Supabase/Neon connection with self-signed certificates in some environments
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
-const connectionString = config.database.url;
+export { sanitizePostgresUrl };
 
-// For persistent container environments (Railway), we use a larger pool
-const pool = new Pool({
-    connectionString,
-    max: 10,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 30000,
-    ssl: connectionString.includes('supabase') ||
-        connectionString.includes('neon.tech') ||
-        connectionString.includes('render.com') ||
-        connectionString.includes('railway.app')
-        ? { rejectUnauthorized: false }
-        : false
-});
+const managedPool = createManagedDbPool(config.database.url);
 
-export const db = drizzle(pool, { schema });
-
-// Helper to check DB health
-export const checkDbHealth = async () => {
-    try {
-        await db.execute(sql`SELECT 1`);
-        return true;
-    } catch (error) {
-        console.error('Database health check failed:', error);
-        return false;
-    }
-};
+export const client = managedPool.client;
+export const db = managedPool.db;
+export const resetDbPool = managedPool.resetDbPool;
+export const closeDbPool = managedPool.closeDbPool;
+export const checkDbHealth = managedPool.checkDbHealth;
+export const startDbHealthWatchdog = managedPool.startDbHealthWatchdog;
+export const stopDbHealthWatchdog = managedPool.stopDbHealthWatchdog;
 
 export default db;

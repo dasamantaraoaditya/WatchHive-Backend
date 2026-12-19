@@ -1,12 +1,95 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../db/index.js';
 import { lists, listItems, entries, users, follows, suggestions } from '../db/schema.js';
-import { eq, and, desc, asc } from 'drizzle-orm';
-import { authMiddleware } from '../middleware/auth.middleware.js';
+import { eq, and, desc, asc, or, sql } from 'drizzle-orm';
+import { authMiddleware, optionalAuthMiddleware } from '../middleware/auth.middleware.js';
 import tmdbService from '../services/tmdb.service.js';
 import { formatUserWithAvatar } from '../utils/avatar.util.js';
 
 const router = Router();
+
+/**
+ * Deduplicate list items by tmdbId and enrich them with the owner's local entry
+ * plus optional TMDB metadata (title, posterPath, backdropPath, releaseDate, voteAverage).
+ */
+async function buildEnrichedRankedItems(
+    rawItems: Array<{
+        id: string;
+        listId: string;
+        tmdbId: number;
+        mediaType: string;
+        orderIndex: number;
+        addedAt: Date;
+    }>,
+    ownerUserId: string,
+    includeTmdbDetails: boolean
+) {
+    const uniqueItemsMap = new Map<number, typeof rawItems[0]>();
+    (rawItems || []).forEach(item => {
+        if (!uniqueItemsMap.has(item.tmdbId)) {
+            uniqueItemsMap.set(item.tmdbId, item);
+        }
+    });
+    const uniqueItems = Array.from(uniqueItemsMap.values());
+
+    return Promise.all(
+        uniqueItems.map(async (item) => {
+            const [localEntry] = await db.select({
+                title: entries.title,
+                rating: entries.rating,
+                review: entries.review,
+                tags: entries.tags,
+                watchedAt: entries.watchedAt,
+                posterPath: entries.posterPath,
+                backdropPath: entries.backdropPath,
+            }).from(entries).where(
+                and(eq(entries.userId, ownerUserId), eq(entries.tmdbId, item.tmdbId))
+            ).orderBy(desc(entries.watchedAt)).limit(1);
+
+            let title = localEntry?.title || null;
+            let posterPath: string | null = localEntry?.posterPath || null;
+            let backdropPath: string | null = localEntry?.backdropPath || null;
+            let releaseDate: string | null = null;
+            let voteAverage: number | null = null;
+            let genres: string[] = [];
+
+            if (includeTmdbDetails) {
+                try {
+                    const details: any = item.mediaType === 'tv'
+                        ? await tmdbService.getTVShowDetails(item.tmdbId)
+                        : await tmdbService.getMovieDetails(item.tmdbId);
+                    if (details) {
+                        title = title || details.title || details.name || null;
+                        posterPath = posterPath || details.poster_path || null;
+                        backdropPath = backdropPath || details.backdrop_path || null;
+                        releaseDate = details.release_date || details.first_air_date || null;
+                        voteAverage = details.vote_average ?? null;
+                        genres = Array.isArray(details.genres)
+                            ? details.genres.slice(0, 2).map((g: any) => g.name).filter(Boolean)
+                            : [];
+                    }
+                } catch (e) {
+                    console.error(`Failed to fetch TMDB details for tmdbId ${item.tmdbId}:`, e);
+                }
+            }
+
+            const localRating = localEntry?.rating != null ? Number(localEntry.rating) : null;
+            return {
+                ...item,
+                title: title || (includeTmdbDetails ? `Media #${item.tmdbId}` : null),
+                posterPath,
+                backdropPath,
+                releaseDate,
+                genres,
+                localRating,
+                voteAverage: localRating ?? voteAverage,
+                localReview: localEntry?.review || null,
+                tags: localEntry?.tags || [],
+                watchedAt: localEntry?.watchedAt || null,
+            };
+        })
+    );
+}
 
 // Get (or create) the default "Watchlist"
 /**
@@ -83,24 +166,31 @@ router.get('/watchlist', authMiddleware, async (req: Request, res: Response): Pr
 });
 
 // Get public ranking stacks for a specific user (subject to profile privacy settings)
-router.get('/user/:userId/rankings', authMiddleware, async (req: Request, res: Response): Promise<void> => {
+router.get('/user/:userId/rankings', optionalAuthMiddleware, async (req: Request, res: Response): Promise<void> => {
     try {
-        const { userId } = req.params;
-        const currentUserId = req.user!.userId;
+        const { userId: targetIdentifier } = req.params;
+        const currentUserId = req.user?.userId;
+
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetIdentifier);
 
         const [targetUser] = await db.select({
             id: users.id,
             isPrivate: users.isPrivate,
             privacyLevel: users.privacyLevel,
             showRankings: users.showRankings,
-        }).from(users).where(eq(users.id, userId)).limit(1);
+        }).from(users).where(
+            isUuid
+                ? or(eq(users.id, targetIdentifier), sql`LOWER(${users.username}) = ${targetIdentifier.toLowerCase()}`)
+                : sql`LOWER(${users.username}) = ${targetIdentifier.toLowerCase()}`
+        ).limit(1);
 
         if (!targetUser) {
             res.status(404).json({ error: 'User not found' });
             return;
         }
 
-        const isOwner = currentUserId === userId;
+        const targetId = targetUser.id;
+        const isOwner = Boolean(currentUserId && currentUserId === targetId);
 
         if (!isOwner && targetUser.showRankings === false) {
             res.json([]);
@@ -116,8 +206,12 @@ router.get('/user/:userId/rankings', authMiddleware, async (req: Request, res: R
             }
 
             if (privacyLevel === 'FOLLOWERS_ONLY') {
+                if (!currentUserId) {
+                    res.status(403).json({ error: 'This profile is private. Please sign in to view rankings.' });
+                    return;
+                }
                 const [follow] = await db.select().from(follows).where(
-                    and(eq(follows.followerId, currentUserId), eq(follows.followingId, userId))
+                    and(eq(follows.followerId, currentUserId), eq(follows.followingId, targetId))
                 ).limit(1);
 
                 if (!follow) {
@@ -129,7 +223,7 @@ router.get('/user/:userId/rankings', authMiddleware, async (req: Request, res: R
 
         const rankingLists = await db.query.lists.findMany({
             where: and(
-                eq(lists.userId, userId),
+                eq(lists.userId, targetId),
                 eq(lists.type, 'RANKING_STACK'),
                 ...(isOwner ? [] : [eq(lists.isPublic, true)])
             ),
@@ -141,62 +235,15 @@ router.get('/user/:userId/rankings', authMiddleware, async (req: Request, res: R
             orderBy: desc(lists.updatedAt),
         });
 
-        // Deduplicate items per list
+        // Deduplicate & enrich items per list
         const enrichedLists = await Promise.all(
             rankingLists.map(async (list) => {
-                const uniqueItemsMap = new Map<number, typeof list.items[0]>();
-                (list.items || []).forEach(item => {
-                    if (!uniqueItemsMap.has(item.tmdbId)) {
-                        uniqueItemsMap.set(item.tmdbId, item);
-                    }
-                });
-                const uniqueItems = Array.from(uniqueItemsMap.values());
-
-                const enrichedItems = await Promise.all(
-                    uniqueItems.map(async (item) => {
-                        const [localEntry] = await db.select({
-                            title: entries.title,
-                            rating: entries.rating,
-                        }).from(entries).where(
-                            and(eq(entries.userId, userId), eq(entries.tmdbId, item.tmdbId))
-                        ).orderBy(desc(entries.watchedAt)).limit(1);
-
-                        let title = localEntry?.title || null;
-                        let posterPath: string | null = null;
-                        let releaseDate: string | null = null;
-                        let voteAverage: number | null = null;
-
-                        try {
-                            if (item.mediaType === 'tv') {
-                                const details = await tmdbService.getTVShowDetails(item.tmdbId);
-                                title = title || details.name;
-                                posterPath = details.poster_path;
-                                releaseDate = details.first_air_date;
-                                voteAverage = details.vote_average;
-                            } else {
-                                const details = await tmdbService.getMovieDetails(item.tmdbId);
-                                title = title || details.title;
-                                posterPath = details.poster_path;
-                                releaseDate = details.release_date;
-                                voteAverage = details.vote_average;
-                            }
-                        } catch (e) {
-                            console.error(`Failed to fetch TMDB details for tmdbId ${item.tmdbId}:`, e);
-                        }
-
-                        return {
-                            ...item,
-                            title: title || `Media #${item.tmdbId}`,
-                            posterPath,
-                            releaseDate,
-                            voteAverage: localEntry?.rating ? Number(localEntry.rating) : voteAverage,
-                        };
-                    })
-                );
+                const enrichedItems = await buildEnrichedRankedItems(list.items || [], targetId, true);
 
                 return {
                     ...list,
                     items: enrichedItems,
+                    itemCount: enrichedItems.length,
                 };
             })
         );
@@ -208,15 +255,126 @@ router.get('/user/:userId/rankings', authMiddleware, async (req: Request, res: R
     }
 });
 
+// Get a single public/shared ranking stack with enriched items & owner profile
+router.get('/:listId/public', optionalAuthMiddleware, async (req: Request, res: Response): Promise<void> => {
+    try {
+        const { listId } = req.params;
+        const currentUserId = req.user?.userId;
+
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(listId)) {
+            res.status(400).json({ error: 'Invalid list ID' });
+            return;
+        }
+
+        const list = await db.query.lists.findFirst({
+            where: eq(lists.id, listId),
+            with: {
+                items: {
+                    orderBy: asc(listItems.orderIndex),
+                },
+            },
+        });
+
+        if (!list) {
+            res.status(404).json({ error: 'Ranking stack not found' });
+            return;
+        }
+
+        const [owner] = await db.select({
+            id: users.id,
+            username: users.username,
+            displayName: users.displayName,
+            profilePictureUrl: users.profilePictureUrl,
+            isPrivate: users.isPrivate,
+            privacyLevel: users.privacyLevel,
+            showRankings: users.showRankings,
+        }).from(users).where(eq(users.id, list.userId)).limit(1);
+
+        if (!owner) {
+            res.status(404).json({ error: 'Stack owner not found' });
+            return;
+        }
+
+        const isOwner = Boolean(currentUserId && currentUserId === owner.id);
+        if (!isOwner) {
+            if (!list.isPublic || owner.showRankings === false) {
+                res.status(403).json({ error: 'This ranking stack is private' });
+                return;
+            }
+            const privacyLevel = owner.privacyLevel || (owner.isPrivate ? 'FOLLOWERS_ONLY' : 'PUBLIC');
+            if (privacyLevel === 'PRIVATE') {
+                res.status(403).json({ error: 'Private profile' });
+                return;
+            }
+            if (privacyLevel === 'FOLLOWERS_ONLY') {
+                if (!currentUserId) {
+                    res.status(403).json({ error: 'Followers only. Please sign in to view this stack.' });
+                    return;
+                }
+                const [follow] = await db.select().from(follows).where(
+                    and(eq(follows.followerId, currentUserId), eq(follows.followingId, owner.id))
+                ).limit(1);
+                if (!follow) {
+                    res.status(403).json({ error: 'Followers only' });
+                    return;
+                }
+            }
+        }
+
+        const enrichedItems = await buildEnrichedRankedItems(list.items || [], owner.id, true);
+
+        res.json({
+            list: {
+                ...list,
+                items: enrichedItems,
+                itemCount: enrichedItems.length,
+            },
+            items: enrichedItems,
+            owner: formatUserWithAvatar(owner),
+        });
+    } catch (error) {
+        console.error('Error fetching public ranking stack:', error);
+        res.status(500).json({ error: 'Failed to fetch ranking stack' });
+    }
+});
+
 // Get all lists for the user
 router.get('/', authMiddleware, async (req: Request, res: Response): Promise<void> => {
     try {
         const userId = req.user!.userId;
         const userLists = await db.query.lists.findMany({
             where: eq(lists.userId, userId),
+            with: {
+                items: {
+                    columns: {
+                        id: true,
+                        tmdbId: true,
+                        orderIndex: true,
+                        mediaType: true,
+                        addedAt: true,
+                    },
+                    orderBy: asc(listItems.orderIndex),
+                },
+            },
             orderBy: desc(lists.updatedAt),
         });
-        res.json(userLists);
+
+        const enrichedLists = userLists.map((list) => {
+            const seen = new Set<number>();
+            const uniqueItems = (list.items || []).filter(item => {
+                if (seen.has(item.tmdbId)) return false;
+                seen.add(item.tmdbId);
+                return true;
+            });
+
+            return {
+                ...list,
+                items: uniqueItems,
+                itemCount: uniqueItems.length,
+            };
+        });
+
+        res.json(enrichedLists);
     } catch (error) {
         console.error('Error fetching lists:', error);
         res.status(500).json({ error: 'Failed to fetch lists' });
@@ -255,7 +413,7 @@ router.post('/', authMiddleware, async (req: Request, res: Response): Promise<vo
             })
             .returning();
 
-        res.status(201).json(newList);
+        res.status(201).json({ ...newList, items: [], itemCount: 0 });
     } catch (error) {
         console.error('Error creating list:', error);
         res.status(500).json({ error: 'Failed to create list' });
@@ -445,7 +603,8 @@ router.delete('/:listId/items/:tmdbId', authMiddleware, async (req: Request, res
             .returning();
 
         if (result.length === 0) {
-            res.status(404).json({ error: 'Item not found in list' });
+            // Idempotent DELETE: item is already not in the list
+            res.json({ message: 'Removed' });
             return;
         }
 
@@ -526,51 +685,8 @@ router.get('/:listId/ranked', authMiddleware, async (req: Request, res: Response
             .where(eq(listItems.listId, listId))
             .orderBy(asc(listItems.orderIndex));
 
-        // Deduplicate listItems by tmdbId
-        const uniqueItemsMap = new Map<number, typeof rawItems[0]>();
-        rawItems.forEach(item => {
-            if (!uniqueItemsMap.has(item.tmdbId)) {
-                uniqueItemsMap.set(item.tmdbId, item);
-            }
-        });
-        const uniqueItems = Array.from(uniqueItemsMap.values());
-
-        // Enrich with latest single local entry per tmdbId
-        const rankedItems = await Promise.all(
-            uniqueItems.map(async (item) => {
-                const [localEntry] = await db
-                    .select({
-                        rating: entries.rating,
-                        review: entries.review,
-                        tags: entries.tags,
-                        watchedAt: entries.watchedAt,
-                        title: entries.title,
-                    })
-                    .from(entries)
-                    .where(
-                        and(
-                            eq(entries.userId, list.userId),
-                            eq(entries.tmdbId, item.tmdbId)
-                        )
-                    )
-                    .orderBy(desc(entries.watchedAt))
-                    .limit(1);
-
-                return {
-                    id: item.id,
-                    listId: item.listId,
-                    tmdbId: item.tmdbId,
-                    mediaType: item.mediaType,
-                    orderIndex: item.orderIndex,
-                    addedAt: item.addedAt,
-                    localRating: localEntry?.rating || null,
-                    localReview: localEntry?.review || null,
-                    tags: localEntry?.tags || [],
-                    watchedAt: localEntry?.watchedAt || null,
-                    title: localEntry?.title || null,
-                };
-            })
-        );
+        // Deduplicate listItems by tmdbId and enrich with local entry metadata
+        const rankedItems = await buildEnrichedRankedItems(rawItems, list.userId, false);
 
         // Note: For movies without local entries, frontend will fetch metadata from TMDB.
         // For filtering, if we only have local metadata, we filter here.

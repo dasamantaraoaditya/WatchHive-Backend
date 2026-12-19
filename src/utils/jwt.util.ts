@@ -4,6 +4,8 @@ import { config } from '../config.js';
 export interface JWTPayload {
     userId: string;
     email: string;
+    tokenVersion?: number;
+    isEmailVerified?: boolean;
 }
 
 export const generateAccessToken = (payload: JWTPayload): string => {
@@ -31,5 +33,34 @@ export const verifyRefreshToken = (token: string): JWTPayload => {
         return jwt.verify(token, config.jwt.refreshSecret) as JWTPayload;
     } catch (error) {
         throw new Error('Invalid or expired refresh token');
+    }
+};
+
+export interface AccessTokenInspection {
+    userId: string;
+    expired: boolean;
+}
+
+/**
+ * Cryptographically verifies an access token for rate-limit key attribution.
+ * Uses `ignoreExpiration: true` only after verifying the HMAC signature so expired
+ * tokens cannot be forged while still isolating looping clients from healthy traffic.
+ */
+export const inspectAccessTokenForRateLimit = (token: string): AccessTokenInspection | null => {
+    try {
+        const payload = jwt.verify(token, config.jwt.secret) as JWTPayload;
+        return payload?.userId ? { userId: payload.userId, expired: false } : null;
+    } catch (error) {
+        if (error instanceof jwt.TokenExpiredError) {
+            try {
+                const payload = jwt.verify(token, config.jwt.secret, {
+                    ignoreExpiration: true,
+                }) as JWTPayload;
+                return payload?.userId ? { userId: payload.userId, expired: true } : null;
+            } catch {
+                return null;
+            }
+        }
+        return null;
     }
 };

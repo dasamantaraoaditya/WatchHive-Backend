@@ -134,12 +134,18 @@ class TMDbService {
   private apiKey: string;
   private client: AxiosInstance;
   private cache = new TMDbCache(3000);
+  private inFlightRequests = new Map<string, Promise<any>>();
 
   constructor() {
     if (!TMDB_API_KEY) {
-      throw new Error('TMDB_API_KEY is not defined in environment variables');
+      if (process.env.NODE_ENV === 'test') {
+        this.apiKey = 'mock-tmdb-key-for-test';
+      } else {
+        throw new Error('TMDB_API_KEY is not defined in environment variables');
+      }
+    } else {
+      this.apiKey = TMDB_API_KEY;
     }
-    this.apiKey = TMDB_API_KEY;
 
     // Use connection pooling with keepAlive to reuse TCP/TLS connections
     this.client = axios.create({
@@ -155,6 +161,9 @@ class TMDbService {
    */
   private getTtlForUrl(url: string = ''): number {
     if (url.includes('/trending/')) return 60 * 60 * 1000; // 1 hour
+    if (url.includes('/now_playing') || url.includes('/on_the_air') || url.includes('/airing_today')) return 60 * 60 * 1000; // 1 hour
+    if (url.includes('/upcoming')) return 2 * 60 * 60 * 1000; // 2 hours
+    if (url.includes('/collection/')) return 24 * 60 * 60 * 1000; // 24 hours
     if (url.includes('/recommendations')) return 6 * 60 * 60 * 1000; // 6 hours
     if (url.includes('/search/')) return 15 * 60 * 1000; // 15 mins
     if (url.includes('/discover/')) return 30 * 60 * 1000; // 30 mins
@@ -181,42 +190,56 @@ class TMDbService {
       return cached;
     }
 
-    let lastError: Error | null = null;
-    for (let attempt = 1; attempt <= retries; attempt++) {
-      try {
-        const response = await this.client.request<T>({
-          ...config,
-          params: {
-            api_key: this.apiKey,
-            ...config.params,
-          },
-        });
-        const data = response.data;
-        const effectiveTtl = ttlMs ?? this.getTtlForUrl(config.url);
-        this.cache.set(cacheKey, data, effectiveTtl);
-        return data;
-      } catch (error: any) {
-        lastError = error;
-        const code = error?.code || error?.cause?.code || '';
-        const isRetryable = ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'ERR_SOCKET_CONNECTION_TIMEOUT'].includes(code)
-          || (error?.response?.status === 429)  // rate limited
-          || (error?.response?.status >= 500);  // server error
-
-        // Don't retry on 404 Not Found
-        if (error?.response?.status === 404) {
-          throw error;
-        }
-
-        if (isRetryable && attempt < retries) {
-          const delay = 1000;
-          console.warn(`TMDb request failed (attempt ${attempt}/${retries}, code: ${code}). Retrying in ${delay}ms...`);
-          await new Promise(resolve => setTimeout(resolve, delay));
-        } else {
-          break;
-        }
-      }
+    // Single-flight deduplication: reuse ongoing request for the same key
+    if (this.inFlightRequests.has(cacheKey)) {
+      return this.inFlightRequests.get(cacheKey) as Promise<T>;
     }
-    throw lastError;
+
+    const requestPromise = (async () => {
+      try {
+        let lastError: Error | null = null;
+        for (let attempt = 1; attempt <= retries; attempt++) {
+          try {
+            const response = await this.client.request<T>({
+              ...config,
+              params: {
+                api_key: this.apiKey,
+                ...config.params,
+              },
+            });
+            const data = response.data;
+            const effectiveTtl = ttlMs ?? this.getTtlForUrl(config.url);
+            this.cache.set(cacheKey, data, effectiveTtl);
+            return data;
+          } catch (error: any) {
+            lastError = error;
+            const code = error?.code || error?.cause?.code || '';
+            const isRetryable = ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'ERR_SOCKET_CONNECTION_TIMEOUT'].includes(code)
+              || (error?.response?.status === 429)  // rate limited
+              || (error?.response?.status >= 500);  // server error
+
+            // Don't retry on 404 Not Found
+            if (error?.response?.status === 404) {
+              throw error;
+            }
+
+            if (isRetryable && attempt < retries) {
+              const delay = 1000;
+              console.warn(`TMDb request failed (attempt ${attempt}/${retries}, code: ${code}). Retrying in ${delay}ms...`);
+              await new Promise(resolve => setTimeout(resolve, delay));
+            } else {
+              break;
+            }
+          }
+        }
+        throw lastError;
+      } finally {
+        this.inFlightRequests.delete(cacheKey);
+      }
+    })();
+
+    this.inFlightRequests.set(cacheKey, requestPromise);
+    return requestPromise;
   }
 
   /**
@@ -342,6 +365,21 @@ class TMDbService {
   }
 
   /**
+   * Find movie or TV show by external ID (e.g. IMDb ID)
+   */
+  async findByExternalId(externalId: string, source: string = 'imdb_id'): Promise<any> {
+    try {
+      return await this.requestWithRetry<any>({
+        url: `/find/${externalId}`,
+        params: { external_source: source },
+      });
+    } catch (error) {
+      console.error('Error finding by external ID:', error);
+      return null;
+    }
+  }
+
+  /**
    * Get movie details by TMDb ID
    */
   async getMovieDetails(movieId: number): Promise<TMDbMovieDetails> {
@@ -419,6 +457,34 @@ class TMDbService {
   }
 
   /**
+   * Get lightweight media summary (title, year, poster_path, media_type) without heavy enrichments
+   */
+  async getMediaSummary(tmdbId: number, mediaType?: 'movie' | 'tv'): Promise<{ title: string; year: string; poster_path: string | null; media_type: 'movie' | 'tv' } | null> {
+    const typesToTry: ('movie' | 'tv')[] = mediaType ? [mediaType] : ['movie', 'tv'];
+    for (const type of typesToTry) {
+      try {
+        const data = await this.requestWithRetry<any>({
+          url: `/${type}/${tmdbId}`,
+        });
+        if (data) {
+          return {
+            title: data.title || data.name || '',
+            year: (data.release_date || data.first_air_date || '').slice(0, 4),
+            poster_path: data.poster_path || null,
+            media_type: type,
+          };
+        }
+      } catch (err: any) {
+        if (err?.response?.status === 404) {
+          continue;
+        }
+        console.warn(`Failed to fetch ${type} summary for ID ${tmdbId}:`, err?.message || err);
+      }
+    }
+    return null;
+  }
+
+  /**
    * Get TV season details by TV ID and Season Number
    */
   async getTVSeasonDetails(tvId: number, seasonNumber: number): Promise<any> {
@@ -476,6 +542,99 @@ class TMDbService {
     } catch (error) {
       console.error('Error getting trending:', error);
       throw new Error('Failed to get trending from TMDb');
+    }
+  }
+
+  /**
+   * Get movie collection details (franchises / sequels)
+   */
+  async getCollectionDetails(collectionId: number): Promise<any> {
+    try {
+      return await this.requestWithRetry({
+        url: `/collection/${collectionId}`,
+      });
+    } catch (error: any) {
+      if (error?.response?.status === 404) {
+        return null;
+      }
+      console.error(`Error getting collection ${collectionId}:`, error);
+      return null;
+    }
+  }
+
+  /**
+   * Get movies currently playing in theaters
+   */
+  async getNowPlayingMovies(page: number = 1): Promise<TMDbSearchResult> {
+    try {
+      const res = await this.requestWithRetry<TMDbSearchResult>({
+        url: '/movie/now_playing',
+        params: { page },
+      });
+      return {
+        ...res,
+        results: (res.results || []).map((r: any) => ({ ...r, media_type: 'movie' })),
+      };
+    } catch (error) {
+      console.error('Error getting now playing movies:', error);
+      return { page, results: [], total_pages: 1, total_results: 0 };
+    }
+  }
+
+  /**
+   * Get upcoming movie releases
+   */
+  async getUpcomingMovies(page: number = 1): Promise<TMDbSearchResult> {
+    try {
+      const res = await this.requestWithRetry<TMDbSearchResult>({
+        url: '/movie/upcoming',
+        params: { page },
+      });
+      return {
+        ...res,
+        results: (res.results || []).map((r: any) => ({ ...r, media_type: 'movie' })),
+      };
+    } catch (error) {
+      console.error('Error getting upcoming movies:', error);
+      return { page, results: [], total_pages: 1, total_results: 0 };
+    }
+  }
+
+  /**
+   * Get TV shows currently on the air
+   */
+  async getOnTheAirTV(page: number = 1): Promise<TMDbSearchResult> {
+    try {
+      const res = await this.requestWithRetry<TMDbSearchResult>({
+        url: '/tv/on_the_air',
+        params: { page },
+      });
+      return {
+        ...res,
+        results: (res.results || []).map((r: any) => ({ ...r, media_type: 'tv' })),
+      };
+    } catch (error) {
+      console.error('Error getting on-the-air TV shows:', error);
+      return { page, results: [], total_pages: 1, total_results: 0 };
+    }
+  }
+
+  /**
+   * Get globally top-rated movies or TV shows
+   */
+  async getTopRated(mediaType: 'movie' | 'tv' = 'movie', page: number = 1): Promise<TMDbSearchResult> {
+    try {
+      const res = await this.requestWithRetry<TMDbSearchResult>({
+        url: `/${mediaType}/top_rated`,
+        params: { page },
+      });
+      return {
+        ...res,
+        results: (res.results || []).map((r: any) => ({ ...r, media_type: mediaType })),
+      };
+    } catch (error) {
+      console.error(`Error getting top rated ${mediaType}:`, error);
+      throw new Error(`Failed to get top rated ${mediaType} from TMDb`);
     }
   }
 
@@ -540,12 +699,38 @@ class TMDbService {
     mediaType?: 'movie' | 'tv' | 'all';
     year?: number;
     genreId?: number;
+    withGenres?: string | number | number[];
+    withOriginalLanguage?: string;
+    withWatchProviders?: string | number;
+    watchRegion?: string;
     sortBy?: string;
+    voteCountGte?: number;
+    primaryReleaseDateGte?: string;
+    primaryReleaseDateLte?: string;
+    airDateGte?: string;
+    airDateLte?: string;
     page?: number;
     query?: string;
     originalLanguage?: string;
   }): Promise<TMDbSearchResult> {
-    const { mediaType = 'all', year, genreId, sortBy = 'popularity.desc', page = 1, query, originalLanguage } = options;
+    const {
+      mediaType = 'all',
+      year,
+      genreId,
+      withGenres,
+      withOriginalLanguage,
+      withWatchProviders,
+      watchRegion,
+      sortBy = 'popularity.desc',
+      voteCountGte = 5,
+      primaryReleaseDateGte,
+      primaryReleaseDateLte,
+      airDateGte,
+      airDateLte,
+      page = 1,
+      query,
+      originalLanguage,
+    } = options;
     try {
       if (query && query.trim()) {
         const cleanQuery = query.trim();
@@ -614,11 +799,29 @@ class TMDbService {
           page,
           sort_by: sortBy === 'release_date.desc' ? 'primary_release_date.desc' : sortBy,
           include_adult: false,
-          'vote_count.gte': 5,
+          'vote_count.gte': voteCountGte,
         };
         if (year) params.primary_release_year = year;
         if (genreId && genreId > 0) params.with_genres = genreId;
         if (originalLanguage) params.with_original_language = originalLanguage;
+        if (withGenres) {
+          params.with_genres = Array.isArray(withGenres) ? withGenres.join(',') : withGenres;
+        }
+        if (withOriginalLanguage) {
+          params.with_original_language = withOriginalLanguage;
+        }
+        if (withWatchProviders) {
+          params.with_watch_providers = String(withWatchProviders);
+        }
+        if (watchRegion) {
+          params.watch_region = watchRegion;
+        }
+        if (primaryReleaseDateGte) {
+          params['primary_release_date.gte'] = primaryReleaseDateGte;
+        }
+        if (primaryReleaseDateLte) {
+          params['primary_release_date.lte'] = primaryReleaseDateLte;
+        }
 
         const res = await this.requestWithRetry<TMDbSearchResult>({
           url: '/discover/movie',
@@ -629,16 +832,34 @@ class TMDbService {
         totalPages = Math.max(totalPages, res.total_pages || 1);
       }
 
-      if (mediaType === 'tv') {
+      if (mediaType === 'tv' || mediaType === 'all') {
         const params: Record<string, any> = {
           page,
           sort_by: sortBy === 'release_date.desc' ? 'first_air_date.desc' : sortBy,
           include_adult: false,
-          'vote_count.gte': 5,
+          'vote_count.gte': voteCountGte,
         };
         if (year) params.first_air_date_year = year;
         if (genreId && genreId > 0) params.with_genres = genreId;
         if (originalLanguage) params.with_original_language = originalLanguage;
+        if (withGenres) {
+          params.with_genres = Array.isArray(withGenres) ? withGenres.join(',') : withGenres;
+        }
+        if (withOriginalLanguage) {
+          params.with_original_language = withOriginalLanguage;
+        }
+        if (withWatchProviders) {
+          params.with_watch_providers = String(withWatchProviders);
+        }
+        if (watchRegion) {
+          params.watch_region = watchRegion;
+        }
+        if (airDateGte) {
+          params['air_date.gte'] = airDateGte;
+        }
+        if (airDateLte) {
+          params['air_date.lte'] = airDateLte;
+        }
 
         const res = await this.requestWithRetry<TMDbSearchResult>({
           url: '/discover/tv',

@@ -2,8 +2,9 @@ import { Router, Request, Response } from 'express';
 import { authMiddleware } from '../middleware/auth.middleware.js';
 import { db } from '../db/index.js';
 import { entries, users, suggestions, listItems, lists } from '../db/schema.js';
-import { eq, desc, and, isNotNull, aliasedTable, count } from 'drizzle-orm';
+import { eq, desc, and, isNotNull, aliasedTable, count, sql } from 'drizzle-orm';
 import { resolveAvatarUrl } from '../utils/avatar.util.js';
+import { mindlensCache } from '../utils/cache.util.js';
 
 const router = Router();
 
@@ -424,64 +425,65 @@ function determineCognitiveArchetype(
  */
 async function computeSuggestionAnalytics(userId: string, globalUserRating: number) {
     try {
-        // 1. Fetch suggestions sent to this user
-        const receivedSuggestions = await db
-            .select({
-                id: suggestions.id,
-                fromUserId: suggestions.fromUserId,
-                tmdbId: suggestions.tmdbId,
-                mediaType: suggestions.mediaType,
-                createdAt: suggestions.createdAt,
-                fromUser: {
-                    id: users.id,
-                    username: users.username,
-                    displayName: users.displayName,
-                    profilePictureUrl: users.profilePictureUrl,
-                }
-            })
-            .from(suggestions)
-            .innerJoin(users, eq(suggestions.fromUserId, users.id))
-            .where(eq(suggestions.toUserId, userId));
-
-        // 2. Fetch user's entries that have suggestedByUserId
         const suggestorAlias = aliasedTable(users, 'suggestor_user');
-        const suggestedEntries = await db
-            .select({
-                id: entries.id,
-                suggestedByUserId: entries.suggestedByUserId,
-                rating: entries.rating,
-                isWatching: entries.isWatching,
-                review: entries.review,
-                suggestor: {
-                    id: suggestorAlias.id,
-                    username: suggestorAlias.username,
-                    displayName: suggestorAlias.displayName,
-                    profilePictureUrl: suggestorAlias.profilePictureUrl,
-                }
-            })
-            .from(entries)
-            .innerJoin(suggestorAlias, eq(entries.suggestedByUserId, suggestorAlias.id))
-            .where(and(eq(entries.userId, userId), isNotNull(entries.suggestedByUserId)));
 
-        // 3. Fetch user's watchlist items that have suggestedByUserId
-        const userWatchlist = await db.query.lists.findFirst({
-            where: and(eq(lists.userId, userId), eq(lists.name, 'Watchlist')),
-            with: {
-                items: {
-                    where: isNotNull(listItems.suggestedByUserId),
-                    with: {
-                        suggestedByUser: {
-                            columns: {
-                                id: true,
-                                username: true,
-                                displayName: true,
-                                profilePictureUrl: true,
+        // Fetch received suggestions, suggested entries, and watchlist items concurrently
+        const [receivedSuggestions, suggestedEntries, userWatchlist] = await Promise.all([
+            db
+                .select({
+                    id: suggestions.id,
+                    fromUserId: suggestions.fromUserId,
+                    tmdbId: suggestions.tmdbId,
+                    mediaType: suggestions.mediaType,
+                    createdAt: suggestions.createdAt,
+                    fromUser: {
+                        id: users.id,
+                        username: users.username,
+                        displayName: users.displayName,
+                        profilePictureUrl: users.profilePictureUrl,
+                    }
+                })
+                .from(suggestions)
+                .innerJoin(users, eq(suggestions.fromUserId, users.id))
+                .where(eq(suggestions.toUserId, userId)),
+
+            db
+                .select({
+                    id: entries.id,
+                    suggestedByUserId: entries.suggestedByUserId,
+                    rating: entries.rating,
+                    isWatching: entries.isWatching,
+                    review: entries.review,
+                    suggestor: {
+                        id: suggestorAlias.id,
+                        username: suggestorAlias.username,
+                        displayName: suggestorAlias.displayName,
+                        profilePictureUrl: suggestorAlias.profilePictureUrl,
+                    }
+                })
+                .from(entries)
+                .innerJoin(suggestorAlias, eq(entries.suggestedByUserId, suggestorAlias.id))
+                .where(and(eq(entries.userId, userId), isNotNull(entries.suggestedByUserId))),
+
+            db.query.lists.findFirst({
+                where: and(eq(lists.userId, userId), eq(lists.name, 'Watchlist')),
+                with: {
+                    items: {
+                        where: isNotNull(listItems.suggestedByUserId),
+                        with: {
+                            suggestedByUser: {
+                                columns: {
+                                    id: true,
+                                    username: true,
+                                    displayName: true,
+                                    profilePictureUrl: true,
+                                }
                             }
                         }
                     }
                 }
-            }
-        });
+            })
+        ]);
 
         const watchlistSuggestedItems = userWatchlist?.items || [];
 
@@ -711,13 +713,23 @@ function computeBehavioralTrails(allEntries: any[]) {
     ];
 }
 
+function parseEntryDateString(e: any): string {
+    const raw = e?.watchedAt || e?.loggedAt || e?.createdAt;
+    if (!raw) return new Date().toISOString().split('T')[0];
+    const d = new Date(raw);
+    return isNaN(d.getTime()) ? new Date().toISOString().split('T')[0] : d.toISOString().split('T')[0];
+}
+
 /**
  * Dynamic Achievement Badges Evaluator
  */
 function evaluateUserBadges(allEntries: any[]) {
     const total = allEntries.length;
     const nightOwlCount = allEntries.filter(e => {
-        const h = new Date(e.watchedAt).getHours();
+        if (!e.watchedAt) return false;
+        const d = new Date(e.watchedAt);
+        if (isNaN(d.getTime())) return false;
+        const h = d.getHours();
         return h >= 22 || h < 4;
     }).length;
 
@@ -726,7 +738,7 @@ function evaluateUserBadges(allEntries: any[]) {
 
     const dateCounts: Record<string, number> = {};
     allEntries.forEach(e => {
-        const d = new Date(e.watchedAt).toISOString().split('T')[0];
+        const d = parseEntryDateString(e);
         dateCounts[d] = (dateCounts[d] || 0) + 1;
     });
 
@@ -846,7 +858,7 @@ function computeDailyTimeSeries(allEntries: any[]) {
         const dateStr = d.toISOString().split('T')[0];
 
         const dayEntries = allEntries.filter(e => {
-            const entryDate = new Date(e.watchedAt).toISOString().split('T')[0];
+            const entryDate = parseEntryDateString(e);
             return entryDate === dateStr;
         });
 
@@ -873,23 +885,34 @@ router.get('/insights', authMiddleware, async (req: Request, res: Response): Pro
     try {
         const userId = req.user!.userId;
 
-        // Fetch user watch history (up to 1,000 entries)
-        const userEntries = await db
-            .select({
-                id: entries.id,
-                title: entries.title,
-                type: entries.type,
-                watchedAt: entries.watchedAt,
-                tags: entries.tags,
-                rating: entries.rating,
-                review: entries.review,
-                isRewatch: entries.isRewatch,
-                tmdbId: entries.tmdbId,
-            })
-            .from(entries)
-            .where(eq(entries.userId, userId))
-            .orderBy(desc(entries.watchedAt))
-            .limit(1000);
+        const cached = mindlensCache.get(userId);
+        if (cached) {
+            res.json(cached);
+            return;
+        }
+
+        // Fetch user watch history (up to 1,000 entries) and suggestion network concurrently
+        const [userEntries, suggestionAnalytics] = await Promise.all([
+            db
+                .select({
+                    id: entries.id,
+                    title: entries.title,
+                    type: entries.type,
+                    watchedAt: entries.watchedAt,
+                    loggedAt: entries.loggedAt,
+                    createdAt: entries.createdAt,
+                    tags: entries.tags,
+                    rating: entries.rating,
+                    review: entries.review,
+                    isRewatch: entries.isRewatch,
+                    tmdbId: entries.tmdbId,
+                })
+                .from(entries)
+                .where(eq(entries.userId, userId))
+                .orderBy(desc(sql`COALESCE(${entries.watchedAt}, ${entries.loggedAt}, ${entries.createdAt})`))
+                .limit(1000),
+            computeSuggestionAnalytics(userId, 7.2)
+        ]);
 
         // Milestone Stage Determination
         const totalEntries = userEntries.length;
@@ -914,26 +937,66 @@ router.get('/insights', authMiddleware, async (req: Request, res: Response): Pro
         // 3. Affective State (Russell's Circumplex Model) over last 7 watches
         const affectiveState = computeAffectiveState(userEntries);
 
-        // 4. Recommender Network & Social Suggestion Concordance
-        const suggestionAnalytics = await computeSuggestionAnalytics(userId, criticalRigor.averageRating);
-
-        // 5. Cognitive Archetype Selection
+        // 4. Cognitive Archetype Selection
         const selectedArchetype = determineCognitiveArchetype(userEntries, tasteBreadth, criticalRigor, suggestionAnalytics);
 
-        // 6. Time of Day Distribution
+        // 5. Time of Day Distribution
         const timeOfDay = { morning: 0, afternoon: 0, evening: 0, night: 0 };
         userEntries.forEach(entry => {
-            const hour = new Date(entry.watchedAt).getHours();
+            if (!entry.watchedAt) return;
+            const d = new Date(entry.watchedAt);
+            if (isNaN(d.getTime())) return;
+            const hour = d.getHours();
             if (hour >= 5 && hour < 12) timeOfDay.morning++;
             else if (hour >= 12 && hour < 17) timeOfDay.afternoon++;
             else if (hour >= 17 && hour < 22) timeOfDay.evening++;
             else timeOfDay.night++;
         });
 
-        // 7. Behavioral Trails, Badges, and Time Series
+        // 6. Behavioral Trails, Badges, and Time Series
         const behavioralTrails = computeBehavioralTrails(userEntries);
         const badges = evaluateUserBadges(userEntries);
         const dailyTimeSeries = computeDailyTimeSeries(userEntries);
+
+        // 7. Aesthetic Profile Mapping
+        const AESTHETIC_GENRES: Record<string, string[]> = {
+            'Noir': ['Crime', 'Thriller', 'Mystery'],
+            'Amber': ['History', 'Romance', 'Drama'],
+            'Concrete': ['Documentary', 'War'],
+            'Forest': ['Adventure', 'Fantasy', 'Family'],
+            'Grit': ['Action', 'Horror'],
+            'Void': ['Science Fiction', 'Sci-Fi'],
+            'Neon': ['Animation', 'Music'],
+            'Pastel': ['Comedy', 'TV Movie']
+        };
+
+        const aestheticCounts: Record<string, number> = {};
+        Object.keys(AESTHETIC_GENRES).forEach(k => aestheticCounts[k] = 0);
+
+        userEntries.forEach(entry => {
+            if (entry.tags && Array.isArray(entry.tags)) {
+                entry.tags.forEach((tag: string) => {
+                    const normTag = tag.trim().toLowerCase();
+                    for (const [aesthetic, genres] of Object.entries(AESTHETIC_GENRES)) {
+                        if (genres.some(g => normTag.includes(g.toLowerCase()))) {
+                            aestheticCounts[aesthetic]++;
+                        }
+                    }
+                });
+            }
+        });
+
+        let topAesthetics = Object.entries(aestheticCounts)
+            .filter(a => a[1] > 0)
+            .sort((a, b) => b[1] - a[1])
+            .map(a => a[0]);
+
+        const allAesthetics = Object.keys(AESTHETIC_GENRES);
+        while (topAesthetics.length < 6) {
+            const randomAes = allAesthetics[Math.floor(Math.random() * allAesthetics.length)];
+            if (!topAesthetics.includes(randomAes)) topAesthetics.push(randomAes);
+        }
+        topAesthetics = topAesthetics.slice(0, 6);
 
         // 8. Generate Observational Insights (Epistemic Humility)
         const insights: string[] = [];
@@ -970,7 +1033,7 @@ router.get('/insights', authMiddleware, async (req: Request, res: Response): Pro
             imageUrl: '',
         };
 
-        res.json({
+        const responsePayload = {
             hasEnoughData: true,
             milestoneStage,
             calibrationProgress: { current: totalEntries, target: 15 },
@@ -993,8 +1056,12 @@ router.get('/insights', authMiddleware, async (req: Request, res: Response): Pro
             themes: tasteBreadth.genreDistribution.map(g => ({ name: g.genre, score: g.weight })),
             timeDistribution: timeOfDay,
             insights,
+            aesthetics: topAesthetics,
             generatedAt: new Date(),
-        });
+        };
+
+        mindlensCache.set(userId, responsePayload, 15 * 60 * 1000); // 15m in-memory cache
+        res.json(responsePayload);
 
     } catch (error) {
         console.error('MindLens Analysis Error:', error);

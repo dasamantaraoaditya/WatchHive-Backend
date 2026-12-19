@@ -1,8 +1,19 @@
 import { db } from '../db/index.js';
-import { notifications } from '../db/schema.js';
-import { eq, and, desc, count } from 'drizzle-orm';
+import { notifications, users } from '../db/schema.js';
+import { eq, and, desc, count, inArray, sql } from 'drizzle-orm';
 import sseManager from './sse.service.js';
 import pushService from './push.service.js';
+import { buildYearReviewNotificationContent } from '../utils/year-review-notification.util.js';
+
+export { buildYearReviewNotificationContent };
+
+export interface YearReviewBroadcastOptions {
+    year?: number;
+    dryRun?: boolean;
+    skipPush?: boolean;
+    userIds?: string[];
+    batchSize?: number;
+}
 
 export const notificationService = {
     /**
@@ -15,8 +26,8 @@ export const notificationService = {
         content: any
     ) => {
         try {
-            // Don't notify yourself
-            if (content.actorId === userId) return null;
+            // Don't notify yourself (system notifications without actorId are allowed)
+            if (content?.actorId && content.actorId === userId) return null;
 
             const [newNotification] = await db.insert(notifications).values({
                 userId,
@@ -62,20 +73,25 @@ export const notificationService = {
      * Mark notification as read
      */
     markAsRead: async (notificationId: string, userId: string) => {
-        return await db
+        const updated = await db
             .update(notifications)
             .set({ isRead: true })
             .where(and(eq(notifications.id, notificationId), eq(notifications.userId, userId)));
+        const unreadCount = await notificationService.getUnreadCount(userId);
+        sseManager.sendToUser(userId, 'unread-count', { count: unreadCount });
+        return updated;
     },
 
     /**
      * Mark all notifications as read
      */
     markAllAsRead: async (userId: string) => {
-        return await db
+        const updated = await db
             .update(notifications)
             .set({ isRead: true })
             .where(and(eq(notifications.userId, userId), eq(notifications.isRead, false)));
+        sseManager.sendToUser(userId, 'unread-count', { count: 0 });
+        return updated;
     },
 
     /**
@@ -87,6 +103,92 @@ export const notificationService = {
             .from(notifications)
             .where(and(eq(notifications.userId, userId), eq(notifications.isRead, false)));
         return result?.value || 0;
+    },
+
+    /**
+     * Broadcast a one-time Year-End Review announcement notification to users who
+     * have not yet received it for the given year. Safe & idempotent across retries.
+     */
+    broadcastYearReview: async (options: YearReviewBroadcastOptions = {}) => {
+        const year = options.year || new Date().getUTCFullYear();
+        const dryRun = Boolean(options.dryRun);
+        const skipPush = Boolean(options.skipPush);
+        const batchSize = Math.max(1, Math.min(options.batchSize || 50, 200));
+        const content = buildYearReviewNotificationContent(year);
+        const campaignKey = content.campaignKey;
+
+        const notYetNotified = sql`NOT EXISTS (
+            SELECT 1 FROM notifications n
+            WHERE n.user_id = ${users.id}
+              AND n.type = 'YEAR_REVIEW'
+              AND n.content->>'campaignKey' = ${campaignKey}
+        )`;
+
+        const whereClause = options.userIds && options.userIds.length > 0
+            ? and(inArray(users.id, options.userIds), notYetNotified)
+            : notYetNotified;
+
+        const targetUsers = await db
+            .select({ id: users.id })
+            .from(users)
+            .where(whereClause);
+
+        if (dryRun || targetUsers.length === 0) {
+            return {
+                year,
+                campaignKey,
+                dryRun,
+                eligibleCount: targetUsers.length,
+                insertedCount: 0,
+                pushAttemptedCount: 0,
+            };
+        }
+
+        let insertedCount = 0;
+        let pushAttemptedCount = 0;
+
+        for (let i = 0; i < targetUsers.length; i += batchSize) {
+            const batch = targetUsers.slice(i, i + batchSize);
+            const rowsToInsert = batch.map((u) => ({
+                userId: u.id,
+                type: 'YEAR_REVIEW' as const,
+                content,
+            }));
+
+            const inserted = await db
+                .insert(notifications)
+                .values(rowsToInsert)
+                .onConflictDoNothing()
+                .returning();
+
+            insertedCount += inserted.length;
+
+            await Promise.allSettled(
+                inserted.map(async (notif) => {
+                    sseManager.sendToUser(notif.userId, 'notification', notif);
+                    const unreadCount = await notificationService.getUnreadCount(notif.userId);
+                    sseManager.sendToUser(notif.userId, 'unread-count', { count: unreadCount });
+
+                    if (!skipPush) {
+                        pushAttemptedCount += 1;
+                        await pushService.sendPushNotification(notif.userId, 'YEAR_REVIEW', content);
+                    }
+                })
+            );
+
+            if (i + batchSize < targetUsers.length) {
+                await new Promise((resolve) => setTimeout(resolve, 150));
+            }
+        }
+
+        return {
+            year,
+            campaignKey,
+            dryRun: false,
+            eligibleCount: targetUsers.length,
+            insertedCount,
+            pushAttemptedCount,
+        };
     }
 };
 

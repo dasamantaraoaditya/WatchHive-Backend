@@ -2,9 +2,11 @@ import jwt from 'jsonwebtoken';
 import { db } from '../db/index.js';
 import { users } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
+import { emailMatchSql, cleanEmail } from '../utils/email.util.js';
 import { generateAccessToken, generateRefreshToken } from '../utils/jwt.util.js';
 import { AppError } from '../middleware/error.middleware.js';
 import { resolveAvatarUrl } from '../utils/avatar.util.js';
+import { getFullAuthUser, AuthUser } from './auth.service.js';
 
 export interface AppleAuthRequest {
     identityToken: string;
@@ -24,6 +26,9 @@ export interface AppleAuthResponse {
         hasGoogleLinked: boolean;
         hasAppleLinked: boolean;
         hasPassword: boolean;
+        isEmailVerified: boolean;
+        preferences?: any;
+        hasCompletedOnboarding?: boolean;
     };
     accessToken: string;
     refreshToken: string;
@@ -61,7 +66,7 @@ export const appleAuthService = {
         // Verify token structure and extract sub & email
         const tokenData = this.decodeAppleToken(identityToken);
         const appleSub = userIdentifier || tokenData.sub;
-        const effectiveEmail = (tokenData.email || clientEmail || '').trim().toLowerCase();
+        const effectiveEmail = cleanEmail(tokenData.email || clientEmail);
 
         let isNewUser = false;
 
@@ -76,6 +81,9 @@ export const appleAuthService = {
                 googleId: users.googleId,
                 appleId: users.appleId,
                 passwordHash: users.passwordHash,
+                tokenVersion: users.tokenVersion,
+                preferences: users.preferences,
+                hasCompletedOnboarding: users.hasCompletedOnboarding,
             })
             .from(users)
             .where(eq(users.appleId, appleSub))
@@ -93,9 +101,12 @@ export const appleAuthService = {
                     googleId: users.googleId,
                     appleId: users.appleId,
                     passwordHash: users.passwordHash,
+                    tokenVersion: users.tokenVersion,
+                    preferences: users.preferences,
+                    hasCompletedOnboarding: users.hasCompletedOnboarding,
                 })
                 .from(users)
-                .where(eq(users.email, effectiveEmail))
+                .where(emailMatchSql(users.email, effectiveEmail))
                 .limit(1);
 
             if (existingEmailUser) {
@@ -116,6 +127,9 @@ export const appleAuthService = {
                         googleId: users.googleId,
                         appleId: users.appleId,
                         passwordHash: users.passwordHash,
+                        tokenVersion: users.tokenVersion,
+                        preferences: users.preferences,
+                        hasCompletedOnboarding: users.hasCompletedOnboarding,
                     });
 
                 user = updatedUser;
@@ -164,6 +178,7 @@ export const appleAuthService = {
                     profilePictureUrl: null,
                     isPrivate: false,
                     privacyLevel: 'PUBLIC',
+                    isEmailVerified: true,
                 })
                 .returning({
                     id: users.id,
@@ -174,6 +189,9 @@ export const appleAuthService = {
                     googleId: users.googleId,
                     appleId: users.appleId,
                     passwordHash: users.passwordHash,
+                    tokenVersion: users.tokenVersion,
+                    preferences: users.preferences,
+                    hasCompletedOnboarding: users.hasCompletedOnboarding,
                 });
 
             user = newUser;
@@ -183,24 +201,34 @@ export const appleAuthService = {
         const accessToken = generateAccessToken({
             userId: user.id,
             email: user.email,
+            tokenVersion: user.tokenVersion ?? 1,
+            isEmailVerified: true,
         });
 
         const refreshToken = generateRefreshToken({
             userId: user.id,
             email: user.email,
+            tokenVersion: user.tokenVersion ?? 1,
+            isEmailVerified: true,
         });
 
+        const fullUser = await getFullAuthUser(user.id);
+        const resolvedUser: AuthUser = fullUser || {
+            id: user.id,
+            username: user.username,
+            email: user.email,
+            displayName: user.displayName,
+            profilePictureUrl: resolveAvatarUrl(user.profilePictureUrl),
+            hasGoogleLinked: Boolean(user.googleId),
+            hasAppleLinked: Boolean(user.appleId),
+            hasPassword: Boolean(user.passwordHash),
+            isEmailVerified: true,
+            preferences: user.preferences,
+            hasCompletedOnboarding: user.hasCompletedOnboarding,
+        };
+
         return {
-            user: {
-                id: user.id,
-                username: user.username,
-                email: user.email,
-                displayName: user.displayName,
-                profilePictureUrl: resolveAvatarUrl(user.profilePictureUrl),
-                hasGoogleLinked: Boolean(user.googleId),
-                hasAppleLinked: Boolean(user.appleId),
-                hasPassword: Boolean(user.passwordHash),
-            },
+            user: resolvedUser,
             accessToken,
             refreshToken,
             isNewUser,

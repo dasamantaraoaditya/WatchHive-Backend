@@ -98,9 +98,8 @@ router.post('/:entryId', authMiddleware, async (req: Request, res: Response): Pr
             .limit(1);
 
         // Get updated like count
-        const [[{ likeCount }]] = await Promise.all([
-            db.select({ likeCount: count() }).from(likes).where(eq(likes.entryId, entryId))
-        ]);
+        const countRes = await db.select({ likeCount: count() }).from(likes).where(eq(likes.entryId, entryId));
+        const likeCount = countRes?.[0]?.likeCount ?? 0;
 
         // Notify and award XP to the entry owner (if not self-like)
         if (like.entry.userId !== userId) {
@@ -210,6 +209,10 @@ router.delete('/:entryId', authMiddleware, async (req: Request, res: Response): 
  *         name: limit
  *         schema:
  *           type: integer
+ *       - in: query
+ *         name: offset
+ *         schema:
+ *           type: integer
  *     responses:
  *       200:
  *         description: Likes list
@@ -217,9 +220,11 @@ router.delete('/:entryId', authMiddleware, async (req: Request, res: Response): 
 router.get('/:entryId', authMiddleware, async (req: Request, res: Response): Promise<void> => {
     try {
         const entryId = req.params.entryId;
-        const page = parseInt(req.query.page as string, 10) || 1;
-        const limit = parseInt(req.query.limit as string, 10) || 20;
-        const offset = (page - 1) * limit;
+        const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
+        const limit = Math.min(50, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
+        const offset = req.query.offset !== undefined
+            ? Math.max(0, parseInt(req.query.offset as string, 10) || 0)
+            : (page - 1) * limit;
 
         // Get likes
         const [likesList, [{ total }]] = await Promise.all([
@@ -228,6 +233,7 @@ router.get('/:entryId', authMiddleware, async (req: Request, res: Response): Pro
                 username: users.username,
                 displayName: users.displayName,
                 profilePictureUrl: users.profilePictureUrl,
+                likedAt: likes.createdAt,
             })
                 .from(likes)
                 .innerJoin(users, eq(likes.userId, users.id))
@@ -243,8 +249,10 @@ router.get('/:entryId', authMiddleware, async (req: Request, res: Response): Pro
             pagination: {
                 page,
                 limit,
+                offset,
                 total,
                 totalPages: Math.ceil(total / limit),
+                hasMore: offset + likesList.length < total,
             },
         });
     } catch (error) {
@@ -277,10 +285,11 @@ router.get('/:entryId/status', authMiddleware, async (req: Request, res: Respons
         const userId = req.user!.userId;
 
         // Check if liked and get total like count
-        const [[like], [{ likeCount }]] = await Promise.all([
+        const [[like], countRes] = await Promise.all([
             db.select().from(likes).where(and(eq(likes.userId, userId), eq(likes.entryId, entryId))).limit(1),
             db.select({ likeCount: count() }).from(likes).where(eq(likes.entryId, entryId))
         ]);
+        const likeCount = countRes?.[0]?.likeCount ?? 0;
 
         res.json({
             isLiked: !!like,

@@ -2,9 +2,10 @@ import { Router, Request, Response } from 'express';
 import { authMiddleware } from '../middleware/auth.middleware.js';
 import { db } from '../db/index.js';
 import { users, suggestions, follows } from '../db/schema.js';
-import { eq, and, desc } from 'drizzle-orm';
+import { eq, and, or, desc } from 'drizzle-orm';
 import notificationService from '../services/notification.service.js';
 import { formatUserWithAvatar } from '../utils/avatar.util.js';
+import { smartSuggestService } from '../services/smart-suggest.service.js';
 
 const router = Router();
 
@@ -73,15 +74,20 @@ router.post('/', authMiddleware, async (req: Request, res: Response): Promise<vo
 
         for (const recipientId of targetIds) {
             try {
-                // Validate that the recipient is a follower of the current user
-                const [isFollowedBy] = await db
+                // Validate that there is a follow connection (either current user follows recipient OR recipient follows current user)
+                const [followConnection] = await db
                     .select()
                     .from(follows)
-                    .where(and(eq(follows.followerId, recipientId), eq(follows.followingId, fromUserId)))
+                    .where(
+                        or(
+                            and(eq(follows.followerId, fromUserId), eq(follows.followingId, recipientId)),
+                            and(eq(follows.followerId, recipientId), eq(follows.followingId, fromUserId))
+                        )
+                    )
                     .limit(1);
 
-                if (!isFollowedBy) {
-                    errors.push(`User ${recipientId} is not following you`);
+                if (!followConnection) {
+                    errors.push(`You must be connected with user ${recipientId} to send suggestions`);
                     continue;
                 }
 
@@ -140,7 +146,7 @@ router.post('/', authMiddleware, async (req: Request, res: Response): Promise<vo
  *     tags: [Suggestions]
  *     summary: Get suggestions sent to the current user
  */
-router.get('/me', authMiddleware, async (req: Request, res: Response): Promise<void> => {
+router.get(['/', '/me'], authMiddleware, async (req: Request, res: Response): Promise<void> => {
     try {
         const userId = req.user!.userId;
 
@@ -235,6 +241,76 @@ router.get('/sent', authMiddleware, async (req: Request, res: Response): Promise
     } catch (error) {
         console.error('Error fetching sent suggestions:', error);
         res.status(500).json({ error: 'Failed to fetch sent suggestions' });
+    }
+});
+
+/**
+ * @openapi
+ * /api/v1/suggestions/smart-suggest:
+ *   get:
+ *     tags: [Suggestions]
+ *     summary: Get personalized SmartSuggest recommendations balancing social influence, consensus, and personal taste
+ *     parameters:
+ *       - in: query
+ *         name: mode
+ *         schema:
+ *           type: string
+ *           enum: [social, watchlist, explore, critic]
+ *           default: social
+ *       - in: query
+ *         name: limit
+ *         schema:
+ *           type: integer
+ *           default: 10
+ *       - in: query
+ *         name: excludeIds
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: seed
+ *         schema:
+ *           type: integer
+ */
+router.get('/smart-suggest', authMiddleware, async (req: Request, res: Response): Promise<void> => {
+    try {
+        const userId = req.user!.userId;
+        const rawMode = String(req.query.mode || 'social');
+        const mode = (rawMode === 'watchlist' || rawMode === 'critic' || rawMode === 'explore')
+            ? rawMode
+            : 'social';
+        const limit = Math.min(25, Math.max(10, parseInt(req.query.limit as string) || 10));
+
+        const excludeIds = typeof req.query.excludeIds === 'string' && req.query.excludeIds.trim()
+            ? req.query.excludeIds
+                .split(',')
+                .map((id) => Number(id.trim()))
+                .filter((id) => Number.isFinite(id) && id > 0)
+            : undefined;
+
+        const seed = req.query.seed !== undefined && req.query.seed !== ''
+            ? parseInt(String(req.query.seed), 10)
+            : undefined;
+
+        const languages = typeof req.query.languages === 'string' && req.query.languages.trim()
+            ? req.query.languages.split(',').map((s) => s.trim()).filter(Boolean)
+            : undefined;
+
+        const genres = typeof req.query.genres === 'string' && req.query.genres.trim()
+            ? req.query.genres.split(',').map((s) => s.trim()).filter(Boolean)
+            : undefined;
+
+        const result = await smartSuggestService.getSmartSuggestions(userId, {
+            mode,
+            limit,
+            excludeIds,
+            seed: Number.isFinite(seed) ? seed : undefined,
+            languages,
+            genres,
+        });
+        res.json(result);
+    } catch (error) {
+        console.error('[Suggestions] Error getting smart suggestions:', error);
+        res.status(500).json({ error: 'Failed to generate smart suggestions' });
     }
 });
 

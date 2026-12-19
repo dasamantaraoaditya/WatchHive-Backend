@@ -105,6 +105,7 @@ function formatPushTitle(type: string): string {
         case 'MENTION': return '📢 Mentioned You';
         case 'FRIEND_STARTED_WATCHING': return '👁️ Started Watching';
         case 'FRIEND_LOGGED_WATCH': return '🎬 Finished Watching';
+        case 'YEAR_REVIEW': return '✨ Your Year-End Review is Ready';
         default: return '🐝 WatchersHive';
     }
 }
@@ -151,6 +152,10 @@ function formatPushBody(type: string, content: any): string {
             }
             return `${actor} finished watching "${title}"`;
         }
+        case 'YEAR_REVIEW': {
+            const yr = content?.year || new Date().getUTCFullYear();
+            return `See what you watched in ${yr}! Open Profile → Show Your Year-End Review to view & share your Story cards.`;
+        }
         default:
             return `${actor} interacted with your content`;
     }
@@ -180,6 +185,10 @@ function getNotificationUrl(type: string, content: any): string {
             return actorId ? `/watch-hive/profile/${actorId}` : '/watch-hive/notifications';
         case 'SUGGESTION':
             return (tmdbId && Number(tmdbId) > 0) ? `/watch-hive/details/${mediaType}/${tmdbId}` : '/watch-hive/notifications';
+        case 'YEAR_REVIEW': {
+            const yr = content?.year || new Date().getUTCFullYear();
+            return content?.url || `/watch-hive/year-review?year=${yr}`;
+        }
         default:
             return '/watch-hive/notifications';
     }
@@ -244,28 +253,21 @@ export const pushService = {
      */
     saveDeviceToken: async (userId: string, token: string, platform = 'android') => {
         try {
-            const [existing] = await db
-                .select()
-                .from(deviceTokens)
-                .where(eq(deviceTokens.token, token))
-                .limit(1);
-
-            if (existing) {
-                await db
-                    .update(deviceTokens)
-                    .set({
-                        userId,
-                        platform,
-                        updatedAt: new Date(),
-                    })
-                    .where(eq(deviceTokens.token, token));
-            } else {
-                await db.insert(deviceTokens).values({
+            await db
+                .insert(deviceTokens)
+                .values({
                     userId,
                     token,
                     platform,
+                })
+                .onConflictDoUpdate({
+                    target: deviceTokens.token,
+                    set: {
+                        userId,
+                        platform,
+                        updatedAt: new Date(),
+                    },
                 });
-            }
 
             return true;
         } catch (error) {

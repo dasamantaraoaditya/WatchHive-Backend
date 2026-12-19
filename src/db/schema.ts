@@ -12,13 +12,13 @@ import {
     index,
     pgEnum
 } from 'drizzle-orm/pg-core';
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 
 // Enums
 export const entryTypeEnum = pgEnum('EntryType', ['MOVIE', 'TV_SHOW', 'EPISODE']);
 export const notificationTypeEnum = pgEnum('NotificationType', [
     'FOLLOW', 'FOLLOW_REQUEST', 'FOLLOW_ACCEPT', 'FOLLOW_REJECT', 'LIKE', 'COMMENT', 'REPLY', 'MENTION', 'SUGGESTION',
-    'FRIEND_STARTED_WATCHING', 'FRIEND_LOGGED_WATCH'
+    'FRIEND_STARTED_WATCHING', 'FRIEND_LOGGED_WATCH', 'YEAR_REVIEW'
 ]);
 export const listTypeEnum = pgEnum('ListType', ['WATCHLIST', 'RANKING_STACK', 'COLLECTION']);
 export const privacyLevelEnum = pgEnum('PrivacyLevel', ['PUBLIC', 'FOLLOWERS_ONLY', 'PRIVATE']);
@@ -45,12 +45,29 @@ export const users = pgTable('users', {
     xp: integer('xp').default(0).notNull(),
     level: integer('level').default(1).notNull(),
     badges: jsonb('badges').default([]).notNull(),
+    watchStreak: integer('watch_streak').default(0).notNull(),
+    lastWatchDate: text('last_watch_date'),
+    preferences: jsonb('preferences').default({}).notNull(),
+    hasCompletedOnboarding: boolean('has_completed_onboarding').default(false).notNull(),
+    tokenVersion: integer('token_version').default(1).notNull(),
     // Password reset fields — populated only during active reset request
     passwordResetToken: text('password_reset_token'),
     passwordResetExpiresAt: timestamp('password_reset_expires_at'),
+    // Email verification fields
+    isEmailVerified: boolean('is_email_verified').default(false).notNull(),
+    emailVerificationToken: text('email_verification_token'),
+    emailVerificationExpiresAt: timestamp('email_verification_expires_at'),
+    // Account lockout fields (brute force protection)
+    failedLoginAttempts: integer('failed_login_attempts').default(0).notNull(),
+    lockoutUntil: timestamp('lockout_until'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
-});
+}, (table) => ({
+    emailLowerIndex: index('users_email_lower_idx').on(sql`LOWER(${table.email})`),
+    usernameLowerIndex: index('users_username_lower_idx').on(sql`LOWER(${table.username})`),
+    googleIdIndex: index('users_google_id_idx').on(table.googleId),
+    xpIndex: index('users_xp_idx').on(table.xp),
+}));
 
 // Entries Table
 export const entries = pgTable('entries', {
@@ -59,7 +76,7 @@ export const entries = pgTable('entries', {
     tmdbId: integer('tmdb_id').notNull(),
     title: text('title').notNull(),
     type: entryTypeEnum('type').notNull(),
-    watchedAt: timestamp('watched_at').notNull(),
+    watchedAt: timestamp('watched_at'),
     rating: decimal('rating', { precision: 3, scale: 1 }),
     review: text('review'),
     tags: text('tags').array(),
@@ -73,13 +90,25 @@ export const entries = pgTable('entries', {
     posterPath: text('poster_path'),
     backdropPath: text('backdrop_path'),
     postToFeed: boolean('post_to_feed').default(true).notNull(),
+    currentSeason: integer('current_season'),
+    seasons: integer('seasons').array(),
+    currentEpisode: integer('current_episode'),
+    totalEpisodesWatched: integer('total_episodes_watched').default(0).notNull(),
+    totalEpisodesCount: integer('total_episodes_count'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
+    loggedAt: timestamp('logged_at').defaultNow().notNull(),
 }, (table) => ({
     userIndex: index('entries_user_id_idx').on(table.userId),
     watchedAtIndex: index('entries_watched_at_idx').on(table.watchedAt),
+    completedAtIndex: index('entries_completed_at_idx').on(table.completedAt),
+    loggedAtIndex: index('entries_logged_at_idx').on(table.loggedAt),
     tmdbIndex: index('entries_tmdb_id_idx').on(table.tmdbId),
     suggestedByIndex: index('entries_suggested_by_user_id_idx').on(table.suggestedByUserId),
+    createdAtIndex: index('entries_created_at_idx').on(table.createdAt),
+    userCreatedIndex: index('entries_user_created_idx').on(table.userId, table.createdAt),
+    userLoggedIndex: index('entries_user_logged_idx').on(table.userId, table.loggedAt),
+    userTmdbIndex: index('entries_user_tmdb_idx').on(table.userId, table.tmdbId),
 }));
 
 // Follows Table
@@ -132,6 +161,18 @@ export const comments = pgTable('comments', {
     userIndex: index('comments_user_id_idx').on(table.userId),
     entryIndex: index('comments_entry_id_idx').on(table.entryId),
     parentIndex: index('comments_parent_comment_id_idx').on(table.parentCommentId),
+}));
+
+// Entry Watch Buddies (Tagged Co-Watchers) Table
+export const entryWatchBuddies = pgTable('entry_watch_buddies', {
+    id: uuid('id').defaultRandom().primaryKey(),
+    entryId: uuid('entry_id').references(() => entries.id, { onDelete: 'cascade' }).notNull(),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+}, (table) => ({
+    uniqueEntryUser: unique().on(table.entryId, table.userId),
+    entryIndex: index('entry_watch_buddies_entry_id_idx').on(table.entryId),
+    userIndex: index('entry_watch_buddies_user_id_idx').on(table.userId),
 }));
 
 // Lists Table
@@ -234,6 +275,28 @@ export const blockedUsers = pgTable('blocked_users', {
     createdAt: timestamp('created_at').defaultNow().notNull(),
 }, (table) => ({
     uniqueBlock: unique().on(table.blockerId, table.blockedId),
+    blockedIdIndex: index('blocked_users_blocked_id_idx').on(table.blockedId),
+    blockerIdIndex: index('blocked_users_blocker_id_idx').on(table.blockerId),
+}));
+
+// Episode Watches Table (Granular TV / Anime Episode Progress)
+export const episodeWatches = pgTable('episode_watches', {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+    tmdbId: integer('tmdb_id').notNull(),
+    seasonNumber: integer('season_number').notNull(),
+    episodeNumber: integer('episode_number').notNull(),
+    episodeId: integer('episode_id'),
+    episodeName: text('episode_name'),
+    watchedAt: timestamp('watched_at').defaultNow().notNull(),
+    rating: decimal('rating', { precision: 3, scale: 1 }),
+    review: text('review'),
+    postToFeed: boolean('post_to_feed').default(false).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+}, (table) => ({
+    uniqueEpisodeWatch: unique().on(table.userId, table.tmdbId, table.seasonNumber, table.episodeNumber),
+    userTmdbIdx: index('episode_watches_user_tmdb_idx').on(table.userId, table.tmdbId),
+    userWatchedIdx: index('episode_watches_user_watched_idx').on(table.userId, table.watchedAt),
 }));
 
 // Relations Definitions
@@ -249,6 +312,7 @@ export const usersRelations = relations(users, ({ many }) => ({
     suggestionsReceived: many(suggestions, { relationName: 'receivedSuggestions' }),
     pushSubscriptions: many(pushSubscriptions),
     deviceTokens: many(deviceTokens),
+    watchBuddyEntries: many(entryWatchBuddies),
 }));
 
 export const entriesRelations = relations(entries, ({ one, many }) => ({
@@ -256,6 +320,7 @@ export const entriesRelations = relations(entries, ({ one, many }) => ({
     suggestedByUser: one(users, { fields: [entries.suggestedByUserId], references: [users.id], relationName: 'suggestedEntries' }),
     likes: many(likes),
     comments: many(comments),
+    watchBuddies: many(entryWatchBuddies),
 }));
 
 export const followsRelations = relations(follows, ({ one }) => ({
@@ -301,4 +366,18 @@ export const pushSubscriptionsRelations = relations(pushSubscriptions, ({ one })
 export const deviceTokensRelations = relations(deviceTokens, ({ one }) => ({
     user: one(users, { fields: [deviceTokens.userId], references: [users.id] }),
 }));
+
+export const episodeWatchesRelations = relations(episodeWatches, ({ one }) => ({
+    user: one(users, { fields: [episodeWatches.userId], references: [users.id] }),
+}));
+
+export const entryWatchBuddiesRelations = relations(entryWatchBuddies, ({ one }) => ({
+    entry: one(entries, { fields: [entryWatchBuddies.entryId], references: [entries.id] }),
+    user: one(users, { fields: [entryWatchBuddies.userId], references: [users.id] }),
+}));
+
+export type EpisodeWatch = typeof episodeWatches.$inferSelect;
+export type NewEpisodeWatch = typeof episodeWatches.$inferInsert;
+export type EntryWatchBuddy = typeof entryWatchBuddies.$inferSelect;
+export type NewEntryWatchBuddy = typeof entryWatchBuddies.$inferInsert;
 

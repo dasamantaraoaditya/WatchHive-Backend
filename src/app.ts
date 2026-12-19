@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import cookieParser from 'cookie-parser';
 import morgan from 'morgan';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -25,25 +26,96 @@ import suggestionsRoutes from './routes/suggestions.routes.js';
 import dataRoutes from './routes/data.routes.js';
 import avatarRoutes from './routes/avatar.routes.js';
 import reportsRoutes from './routes/reports.routes.js';
+import appVersionRoutes from './routes/app-version.routes.js';
+import episodeRoutes from './routes/episode.routes.js';
 import { apiLimiter } from './middleware/rate-limit.middleware.js';
+import { requestLoggerMiddleware } from './middleware/request-logger.middleware.js';
+import { emailService } from './services/email.service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
 
-// Trust reverse proxy (Railway, load balancers) so client IPs are accurately resolved for rate limiting
-app.set('trust proxy', 1);
+// Trust reverse proxy hops (Railway Hikari edge + internal router) so req.ip resolves to the real client IP
+// instead of grouping all users behind a shared edge POP IP into one rate-limit bucket.
+const trustProxySetting = process.env.TRUST_PROXY_HOPS
+    ? parseInt(process.env.TRUST_PROXY_HOPS, 10)
+    : 2;
+app.set('trust proxy', Number.isNaN(trustProxySetting) ? 2 : trustProxySetting);
 
 // Swagger Documentation
 app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
-// Security middleware — allow images from same origin, enable HSTS, hide Express fingerprint
+// Security middleware — allow images from same origin, enable HSTS, hide Express fingerprint, and enforce Content Security Policy (CSP)
 app.use(helmet({
     crossOriginResourcePolicy: { policy: 'cross-origin' },
     hsts: config.nodeEnv === 'production' ? { maxAge: 31536000, includeSubDomains: true, preload: true } : false,
     hidePoweredBy: true,
+    contentSecurityPolicy: {
+        directives: {
+            defaultSrc: ["'self'"],
+            scriptSrc: [
+                "'self'",
+                "'unsafe-inline'",
+                "'unsafe-eval'",
+                'https://cdn.tailwindcss.com',
+                'https://accounts.google.com',
+                'https://apis.google.com',
+                'https://va.vercel-scripts.com',
+            ],
+            styleSrc: [
+                "'self'",
+                "'unsafe-inline'",
+                'https://fonts.googleapis.com',
+                'https://cdn.tailwindcss.com',
+            ],
+            fontSrc: [
+                "'self'",
+                'data:',
+                'https://fonts.gstatic.com',
+            ],
+            imgSrc: [
+                "'self'",
+                'data:',
+                'blob:',
+                'https://image.tmdb.org',
+                'https://*.tmdb.org',
+                'https://lh3.googleusercontent.com',
+                'https://*.googleusercontent.com',
+                'https://watchershive.com',
+                'https://*.watchershive.com',
+                'https://*.railway.app',
+            ],
+            connectSrc: [
+                "'self'",
+                'https://api.themoviedb.org',
+                'https://*.themoviedb.org',
+                'https://accounts.google.com',
+                'https://watchhive-api-production.up.railway.app',
+                'https://watchhive-api-staging.up.railway.app',
+                'https://watchershive.com',
+                'https://*.watchershive.com',
+                'https://*.railway.app',
+                'https://*.vercel.app',
+                'https://va.vercel-scripts.com',
+                'https://vitals.vercel-insights.com',
+                'http://localhost:*',
+                'ws://localhost:*',
+            ],
+            frameSrc: [
+                "'self'",
+                'https://accounts.google.com',
+                'https://www.youtube.com',
+                'https://www.youtube-nocookie.com',
+            ],
+            objectSrc: ["'none'"],
+        },
+    },
 }));
+
+// Cookie parsing for HttpOnly cookie authentication
+app.use(cookieParser());
 
 // CORS — allow both production URL and localhost for development
 const allowedOrigins: string[] = [];
@@ -96,6 +168,9 @@ app.use(
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
+// Stateless request-failure & slow-request JSON logger (zero overhead on healthy fast responses)
+app.use(requestLoggerMiddleware);
+
 // Logging
 if (config.nodeEnv === 'development') {
     app.use(morgan('dev'));
@@ -129,14 +204,25 @@ import { checkDbHealth } from './db/index.js';
  *                   type: string
  *                   example: production
  */
-app.get('/health', async (_req, res) => {
-    const isDbHealthy = await checkDbHealth();
-    res.json({
+const healthHandler = async (_req: express.Request, res: express.Response) => {
+    const isDbHealthy = await checkDbHealth(4000);
+    const isEmailConfigured = emailService.isConfigured();
+    const cleanStr = (s?: string) => (s ? s.trim().replace(/^["']|["']$/g, '') : '');
+    const rKey = cleanStr(config.email.resendApiKey || process.env.RESEND_API_KEY || process.env.RESEND_KEY);
+    res.status(isDbHealthy ? 200 : 503).json({
         status: isDbHealthy ? 'ok' : 'error',
+        version: '1.0.4-verified-domain',
         database: isDbHealthy ? 'connected' : 'disconnected',
+        email: isEmailConfigured ? 'configured' : 'unconfigured',
+        emailProvider: rKey ? 'resend' : config.email.smtp.user ? 'smtp' : 'none',
+        resendPrefix: rKey ? `${rKey.substring(0, 7)}...` : 'missing',
+        emailFrom: config.email.from,
         environment: config.nodeEnv
     });
-});
+};
+
+app.get('/health', healthHandler);
+app.get('/api/v1/health', healthHandler);
 
 // Serve uploaded files statically
 if (config.nodeEnv === 'development') {
@@ -148,10 +234,16 @@ app.use('/api/v1/avatars', avatarRoutes);
 app.use('/api/v1/users/avatar', avatarRoutes);
 app.use('/avatars', avatarRoutes);
 
+// API Versioning & Response Headers Middleware
+app.use('/api/v1', (_req: express.Request, res: express.Response, next: express.NextFunction) => {
+    res.setHeader('X-API-Version', '1.0');
+    next();
+});
+
 // General API rate limiting
 app.use('/api/v1', apiLimiter);
 
-// API routes
+// API v1 routes
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/entries', entriesRoutes);
 app.use('/api/v1/tmdb', tmdbRoutes);
@@ -168,6 +260,17 @@ app.use('/api/v1/stats', statsRoutes);
 app.use('/api/v1/suggestions', suggestionsRoutes);
 app.use('/api/v1/data', dataRoutes);
 app.use('/api/v1/reports', reportsRoutes);
+app.use('/api/v1/app', appVersionRoutes);
+app.use('/api/v1', episodeRoutes);
+
+// API v2 Scaffolding (Forward-Compatibility Gate)
+const v2Router = express.Router();
+v2Router.use((_req: express.Request, res: express.Response, next: express.NextFunction) => {
+    res.setHeader('X-API-Version', '2.0');
+    next();
+});
+v2Router.use('/app', appVersionRoutes);
+app.use('/api/v2', v2Router);
 
 // 404 handler
 app.use(notFoundHandler);
