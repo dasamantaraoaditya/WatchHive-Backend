@@ -7,6 +7,10 @@ import {
   hasStrongSearchMatches,
   parseSearchQuery,
 } from '../utils/search.util.js';
+import {
+  generateQueryCandidates,
+  rankMediaResults,
+} from '../utils/smartSearch.js';
 
 const TMDB_API_KEY = process.env.TMDB_API_KEY;
 const TMDB_BASE_URL = 'https://api.tmdb.org/3';
@@ -50,6 +54,8 @@ export interface TMDbSearchResult {
   results: (TMDbMovie | TMDbTVShow)[];
   total_pages: number;
   total_results: number;
+  correctedQuery?: string;
+  isSmartCorrected?: boolean;
 }
 
 export interface TMDbWatchProvider {
@@ -329,11 +335,56 @@ class TMDbService {
   }
 
   /**
+   * Two-pass smart search: runs direct TMDB search first, falls back to
+   * typo/normalization candidates on page 1 when empty, and reranks results.
+   */
+  private async searchWithSmartFallback(
+    url: '/search/movie' | '/search/tv' | '/search/multi',
+    query: string,
+    page: number = 1,
+    defaultMediaType?: 'movie' | 'tv'
+  ): Promise<TMDbSearchResult> {
+    const clean = query.trim();
+    const direct = await this.smartSearch(url, clean, page, defaultMediaType);
+
+    if (direct.results && direct.results.length > 0) {
+      return {
+        ...direct,
+        results: rankMediaResults(clean, direct.results),
+        isSmartCorrected: false,
+      };
+    }
+
+    if (page === 1 && clean.length >= 3) {
+      const candidates = generateQueryCandidates(clean);
+      for (const candidate of candidates) {
+        const retry = await this.requestWithRetry<TMDbSearchResult>({
+          url,
+          params: { query: candidate, page, include_adult: false },
+        });
+        if (retry.results && retry.results.length > 0) {
+          return {
+            ...retry,
+            results: rankMediaResults(candidate, retry.results),
+            correctedQuery: candidate,
+            isSmartCorrected: true,
+          };
+        }
+      }
+    }
+
+    return {
+      ...direct,
+      isSmartCorrected: false,
+    };
+  }
+
+  /**
    * Search for movies by title
    */
   async searchMovies(query: string, page: number = 1): Promise<TMDbSearchResult> {
     try {
-      return await this.smartSearch('/search/movie', query, page, 'movie');
+      return await this.searchWithSmartFallback('/search/movie', query, page, 'movie');
     } catch (error) {
       console.error('Error searching movies:', error);
       throw new Error('Failed to search movies from TMDb');
@@ -345,7 +396,7 @@ class TMDbService {
    */
   async searchTVShows(query: string, page: number = 1): Promise<TMDbSearchResult> {
     try {
-      return await this.smartSearch('/search/tv', query, page, 'tv');
+      return await this.searchWithSmartFallback('/search/tv', query, page, 'tv');
     } catch (error) {
       console.error('Error searching TV shows:', error);
       throw new Error('Failed to search TV shows from TMDb');
@@ -357,7 +408,7 @@ class TMDbService {
    */
   async searchMulti(query: string, page: number = 1): Promise<TMDbSearchResult> {
     try {
-      return await this.smartSearch('/search/multi', query, page);
+      return await this.searchWithSmartFallback('/search/multi', query, page);
     } catch (error) {
       console.error('Error searching multi:', error);
       throw new Error('Failed to search from TMDb');
