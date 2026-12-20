@@ -8,7 +8,7 @@ import {
   rankMediaResults,
   soundex,
   stripDomainSuffixes,
-} from '../../src/utils/smartSearch.js';
+} from '../../src/utils/search.util.js';
 
 describe('WatchHive-Backend SmartSearch', () => {
   test('normalizes punctuation, middle dots, and diacritics', () => {

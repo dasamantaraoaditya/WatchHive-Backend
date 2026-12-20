@@ -3,14 +3,12 @@ import http from 'http';
 import https from 'https';
 import {
   deduplicateAndRankResults,
+  generateQueryCandidates,
   generateQueryVariants,
   hasStrongSearchMatches,
   parseSearchQuery,
-} from '../utils/search.util.js';
-import {
-  generateQueryCandidates,
   rankMediaResults,
-} from '../utils/smartSearch.js';
+} from '../utils/search.util.js';
 
 const TMDB_API_KEY = process.env.TMDB_API_KEY;
 const TMDB_BASE_URL = 'https://api.tmdb.org/3';
