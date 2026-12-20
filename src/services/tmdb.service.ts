@@ -357,7 +357,6 @@ class TMDbService {
       return {
         ...direct,
         results: rankMediaResults(clean, direct.results),
-        isSmartCorrected: false,
       };
     }
 
@@ -376,10 +375,7 @@ class TMDbService {
       }
     }
 
-    return {
-      ...direct,
-      isSmartCorrected: false,
-    };
+    return direct;
   }
 
   /**
