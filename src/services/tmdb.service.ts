@@ -347,7 +347,13 @@ class TMDbService {
     const clean = query.trim();
     const direct = await this.smartSearch(url, clean, page, defaultMediaType);
 
-    if (direct.results && direct.results.length > 0) {
+    const hasMediaHits = (items: any[] | undefined): boolean => {
+      if (!items || items.length === 0) return false;
+      if (url !== '/search/multi') return true;
+      return items.some((r: any) => !r.media_type || r.media_type === 'movie' || r.media_type === 'tv');
+    };
+
+    if (hasMediaHits(direct.results)) {
       return {
         ...direct,
         results: rankMediaResults(clean, direct.results),
@@ -358,11 +364,8 @@ class TMDbService {
     if (page === 1 && clean.length >= 3) {
       const candidates = generateQueryCandidates(clean);
       for (const candidate of candidates) {
-        const retry = await this.requestWithRetry<TMDbSearchResult>({
-          url,
-          params: { query: candidate, page, include_adult: false },
-        });
-        if (retry.results && retry.results.length > 0) {
+        const retry = await this.smartSearch(url, candidate, page, defaultMediaType);
+        if (hasMediaHits(retry.results)) {
           return {
             ...retry,
             results: rankMediaResults(candidate, retry.results),
