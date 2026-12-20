@@ -1,6 +1,12 @@
 import axios, { AxiosInstance, AxiosRequestConfig } from 'axios';
 import http from 'http';
 import https from 'https';
+import {
+  deduplicateAndRankResults,
+  generateQueryVariants,
+  hasStrongSearchMatches,
+  parseSearchQuery,
+} from '../utils/search.util.js';
 
 const TMDB_API_KEY = process.env.TMDB_API_KEY;
 const TMDB_BASE_URL = 'https://api.tmdb.org/3';
@@ -237,14 +243,97 @@ class TMDbService {
   }
 
   /**
+   * Smart search helper: parses year hints, fetches primary TMDb results,
+   * expands candidates via transliteration/prefix variants on page 1 when needed,
+   * deduplicates, and re-ranks by title relevance + prominence.
+   */
+  private async smartSearch(
+    endpoint: '/search/movie' | '/search/tv' | '/search/multi',
+    query: string,
+    page: number = 1,
+    defaultMediaType?: 'movie' | 'tv'
+  ): Promise<TMDbSearchResult> {
+    const parsed = parseSearchQuery(query);
+    const searchTerm = parsed.cleanQuery || parsed.rawQuery;
+
+    if (!searchTerm) {
+      return { page, results: [], total_pages: 0, total_results: 0 };
+    }
+
+    const primary = await this.requestWithRetry<TMDbSearchResult>({
+      url: endpoint,
+      params: { query: searchTerm, page, include_adult: false },
+    });
+
+    const candidates: any[] = [...(primary.results || [])];
+    let totalPages = primary.total_pages || 0;
+    let totalResults = primary.total_results || candidates.length;
+
+    if (page === 1 && !hasStrongSearchMatches(candidates, searchTerm)) {
+      const extraRequests: Promise<TMDbSearchResult>[] = [];
+
+      // If a trailing year was stripped (e.g. "Wonder Woman 1984"), also check the raw query
+      if (parsed.year && parsed.rawQuery.toLowerCase() !== searchTerm.toLowerCase()) {
+        extraRequests.push(
+          this.requestWithRetry<TMDbSearchResult>({
+            url: endpoint,
+            params: { query: parsed.rawQuery, page: 1, include_adult: false },
+          })
+        );
+      }
+
+      // Fetch page 2 of primary query if available to surface popular/exact matches buried on page 2
+      if ((primary.total_pages || 0) > 1 && candidates.length > 0) {
+        extraRequests.push(
+          this.requestWithRetry<TMDbSearchResult>({
+            url: endpoint,
+            params: { query: searchTerm, page: 2, include_adult: false },
+          })
+        );
+      }
+
+      // Try transliteration / diacritic / prefix variants
+      const variants = generateQueryVariants(searchTerm);
+      for (const variant of variants) {
+        extraRequests.push(
+          this.requestWithRetry<TMDbSearchResult>({
+            url: endpoint,
+            params: { query: variant, page: 1, include_adult: false },
+          })
+        );
+      }
+
+      if (extraRequests.length > 0) {
+        const settled = await Promise.allSettled(extraRequests);
+        for (const outcome of settled) {
+          if (outcome.status === 'fulfilled' && outcome.value?.results) {
+            candidates.push(...outcome.value.results);
+            if (outcome.value.results.length > 0) {
+              totalPages = Math.max(totalPages, outcome.value.total_pages || 1);
+            }
+            totalResults = Math.max(totalResults, outcome.value.total_results || 0);
+          }
+        }
+      }
+    }
+
+    const ranked = deduplicateAndRankResults(candidates, query, defaultMediaType);
+    const pageResults = ranked.slice(0, 20);
+
+    return {
+      page,
+      results: pageResults,
+      total_pages: pageResults.length > 0 ? Math.max(1, totalPages) : 0,
+      total_results: Math.max(totalResults, ranked.length),
+    };
+  }
+
+  /**
    * Search for movies by title
    */
   async searchMovies(query: string, page: number = 1): Promise<TMDbSearchResult> {
     try {
-      return await this.requestWithRetry<TMDbSearchResult>({
-        url: '/search/movie',
-        params: { query, page, include_adult: false },
-      });
+      return await this.smartSearch('/search/movie', query, page, 'movie');
     } catch (error) {
       console.error('Error searching movies:', error);
       throw new Error('Failed to search movies from TMDb');
@@ -256,10 +345,7 @@ class TMDbService {
    */
   async searchTVShows(query: string, page: number = 1): Promise<TMDbSearchResult> {
     try {
-      return await this.requestWithRetry<TMDbSearchResult>({
-        url: '/search/tv',
-        params: { query, page, include_adult: false },
-      });
+      return await this.smartSearch('/search/tv', query, page, 'tv');
     } catch (error) {
       console.error('Error searching TV shows:', error);
       throw new Error('Failed to search TV shows from TMDb');
@@ -271,10 +357,7 @@ class TMDbService {
    */
   async searchMulti(query: string, page: number = 1): Promise<TMDbSearchResult> {
     try {
-      return await this.requestWithRetry<TMDbSearchResult>({
-        url: '/search/multi',
-        params: { query, page, include_adult: false },
-      });
+      return await this.smartSearch('/search/multi', query, page);
     } catch (error) {
       console.error('Error searching multi:', error);
       throw new Error('Failed to search from TMDb');
@@ -586,13 +669,22 @@ class TMDbService {
   }
 
   /**
-   * Discover movies by genre
+   * Discover movies by genre (with optional original language filter)
    */
-  async discoverMoviesByGenre(genreIds: number[], page: number = 1): Promise<TMDbSearchResult> {
+  async discoverMoviesByGenre(genreIds: number[], page: number = 1, originalLanguage?: string): Promise<TMDbSearchResult> {
     try {
+      const params: Record<string, any> = {
+        with_genres: genreIds.join(','),
+        page,
+        sort_by: 'popularity.desc',
+        'vote_count.gte': originalLanguage && originalLanguage !== 'en' ? 10 : 25,
+      };
+      if (originalLanguage) {
+        params.with_original_language = originalLanguage;
+      }
       return await this.requestWithRetry<TMDbSearchResult>({
         url: '/discover/movie',
-        params: { with_genres: genreIds.join(','), page, sort_by: 'popularity.desc' },
+        params,
       });
     } catch (error) {
       console.error('Error discovering movies by genre:', error);
@@ -619,6 +711,7 @@ class TMDbService {
     airDateLte?: string;
     page?: number;
     query?: string;
+    originalLanguage?: string;
   }): Promise<TMDbSearchResult> {
     const {
       mediaType = 'all',
@@ -636,34 +729,44 @@ class TMDbService {
       airDateLte,
       page = 1,
       query,
+      originalLanguage,
     } = options;
     try {
       if (query && query.trim()) {
         const cleanQuery = query.trim();
+        const parsedQuery = parseSearchQuery(cleanQuery);
+        const effectiveQuery = year ? `${parsedQuery.cleanQuery || cleanQuery} ${year}` : cleanQuery;
         let movies: TMDbMovie[] = [];
         let tvs: TMDbTVShow[] = [];
 
         if (mediaType === 'movie' || mediaType === 'all') {
-          const res = await this.requestWithRetry<TMDbSearchResult>({
-            url: '/search/movie',
-            params: { query: cleanQuery, page, primary_release_year: year, include_adult: false },
-          });
+          const res = await this.smartSearch('/search/movie', effectiveQuery, page, 'movie');
           movies = (res.results || []).map((m: any) => ({ ...m, media_type: 'movie' }));
         }
 
         if (mediaType === 'tv' || mediaType === 'all') {
-          const res = await this.requestWithRetry<TMDbSearchResult>({
-            url: '/search/tv',
-            params: { query: cleanQuery, page, first_air_date_year: year, include_adult: false },
-          });
+          const res = await this.smartSearch('/search/tv', effectiveQuery, page, 'tv');
           tvs = (res.results || []).map((t: any) => ({ ...t, media_type: 'tv' }));
         }
 
         let combined: any[] = [...movies, ...tvs];
 
+        // Filter by year if explicitly specified in discover options
+        if (year) {
+          combined = combined.filter((item: any) => {
+            const d = item.release_date || item.first_air_date || '';
+            return d.startsWith(String(year));
+          });
+        }
+
         // Filter by genre if specified
         if (genreId && genreId > 0) {
           combined = combined.filter((item: any) => item.genre_ids && item.genre_ids.includes(genreId));
+        }
+
+        // Filter by original language if specified
+        if (originalLanguage) {
+          combined = combined.filter((item: any) => item.original_language === originalLanguage);
         }
 
         // Apply sorting
@@ -676,7 +779,7 @@ class TMDbService {
         } else if (sortBy === 'vote_average.desc') {
           combined.sort((a: any, b: any) => (b.vote_average || 0) - (a.vote_average || 0));
         } else {
-          combined.sort((a: any, b: any) => (b.popularity || 0) - (a.popularity || 0));
+          combined = deduplicateAndRankResults(combined, effectiveQuery);
         }
 
         return {
@@ -700,6 +803,7 @@ class TMDbService {
         };
         if (year) params.primary_release_year = year;
         if (genreId && genreId > 0) params.with_genres = genreId;
+        if (originalLanguage) params.with_original_language = originalLanguage;
         if (withGenres) {
           params.with_genres = Array.isArray(withGenres) ? withGenres.join(',') : withGenres;
         }
@@ -737,6 +841,7 @@ class TMDbService {
         };
         if (year) params.first_air_date_year = year;
         if (genreId && genreId > 0) params.with_genres = genreId;
+        if (originalLanguage) params.with_original_language = originalLanguage;
         if (withGenres) {
           params.with_genres = Array.isArray(withGenres) ? withGenres.join(',') : withGenres;
         }
