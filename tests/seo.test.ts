@@ -1,12 +1,15 @@
 import { describe, it, expect } from '@jest/globals';
+import express from 'express';
 import request from 'supertest';
-import app from '../src/app.js';
-import {
+import seoRoutes, {
     buildSitemapXml,
     normalizeCanonicalPath,
     resolveStaticRouteSeo,
     SITE_ORIGIN,
 } from '../src/routes/seo.routes.js';
+
+const testApp = express();
+testApp.use('/api/v1/seo', seoRoutes);
 
 describe('SEO Route Helpers & Endpoints', () => {
     describe('normalizeCanonicalPath', () => {
@@ -59,14 +62,14 @@ describe('SEO Route Helpers & Endpoints', () => {
 
     describe('HTTP endpoints', () => {
         it('GET /api/v1/seo/metadata returns structured metadata for static routes', async () => {
-            const res = await request(app).get('/api/v1/seo/metadata?path=/support').expect(200);
+            const res = await request(testApp).get('/api/v1/seo/metadata?path=/support').expect(200);
             expect(res.body.canonicalPath).toBe('/watch-hive/support');
             expect(res.body.noindex).toBe(false);
             expect(res.body.title).toContain('Support');
         });
 
         it('GET /api/v1/seo/sitemap.xml serves valid XML with Cache-Control', async () => {
-            const res = await request(app).get('/api/v1/seo/sitemap.xml').expect(200);
+            const res = await request(testApp).get('/api/v1/seo/sitemap.xml').expect(200);
             expect(res.headers['content-type']).toContain('application/xml');
             expect(res.text).toContain('<urlset');
             expect(res.text).toContain('https://www.watchershive.com/</loc>');
