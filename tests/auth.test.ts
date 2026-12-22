@@ -50,9 +50,6 @@ await jest.unstable_mockModule('../src/services/auth.service.js', () => ({
     }),
 }));
 
-const { googleAuthService } = await import('../src/services/google-auth.service.js');
-(googleAuthService as any).loginOrRegister = mockGoogleLogin;
-
 await jest.unstable_mockModule('../src/db/index.js', () => ({
     db: {},
     checkDbHealth: mockCheckDb,
@@ -75,6 +72,9 @@ await jest.unstable_mockModule('../src/services/tmdb.service.js', () => ({
 }));
 
 // ─── Dynamic imports after mocks ─────────────────────────────────────────────
+
+const { googleAuthService } = await import('../src/services/google-auth.service.js');
+(googleAuthService as any).loginOrRegister = mockGoogleLogin;
 
 const { default: request } = await import('supertest');
 const { default: app } = await import('../src/app.js');
