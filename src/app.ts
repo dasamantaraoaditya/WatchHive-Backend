@@ -28,6 +28,7 @@ import avatarRoutes from './routes/avatar.routes.js';
 import reportsRoutes from './routes/reports.routes.js';
 import appVersionRoutes from './routes/app-version.routes.js';
 import episodeRoutes from './routes/episode.routes.js';
+import seoRoutes from './routes/seo.routes.js';
 import { apiLimiter } from './middleware/rate-limit.middleware.js';
 import { requestLoggerMiddleware } from './middleware/request-logger.middleware.js';
 import { emailService } from './services/email.service.js';
@@ -261,6 +262,7 @@ app.use('/api/v1/suggestions', suggestionsRoutes);
 app.use('/api/v1/data', dataRoutes);
 app.use('/api/v1/reports', reportsRoutes);
 app.use('/api/v1/app', appVersionRoutes);
+app.use('/api/v1/seo', seoRoutes);
 app.use('/api/v1', episodeRoutes);
 
 // API v2 Scaffolding (Forward-Compatibility Gate)
