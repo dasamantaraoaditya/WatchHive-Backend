@@ -207,7 +207,7 @@ export function resolveStaticRouteSeo(normalizedPath: string): SeoMetadataPayloa
         return makePayload({
             title: 'WatchersHive — Track Movies, Anime, K-Drama & TV Series',
             description:
-                'WatchersHive (WatchHive) is your ad-free social cinema diary. Track movies, TV episodes, anime, and K-dramas, rate with half-stars, rank lists, discover MindLens insights, and share year-end reviews on Web, iOS & Android.',
+                'WatchersHive (WatchHive) is your ad-free social cinema diary. Track movies, TV episodes, anime, and K-dramas, share reviews and ratings, follow the social feed with cinema news, rank lists, explore MindLens insights, and share year-end reviews on Web, iOS & Android.',
             canonicalPath: '/',
             headline: 'Track Every Frame. Share the Buzz.',
             bodySummary:
