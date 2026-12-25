@@ -208,6 +208,18 @@ function normalizeLanguageCode(lang: string): string | null {
     return LANGUAGE_NAME_TO_CODE[trimmed] || null;
 }
 
+const SMART_SUGGEST_CONTEXT_TTL_MS = 5 * 60 * 1000;
+const SMART_SUGGEST_RESULT_TTL_MS = 10 * 60 * 1000;
+const SMART_SUGGEST_TIMEOUT_MS = 450;
+const GLOBAL_FALLBACK_TTL_MS = 30 * 60 * 1000;
+
+let globalSmartSuggestFallbackCache: {
+    items: SmartSuggestItem[];
+    expiresAt: number;
+} | null = null;
+
+const inFlightSmartSuggestBuilds = new Map<string, Promise<SmartSuggestResponse>>();
+
 export class SmartSuggestService {
     private normalizeMode(mode?: string): SmartSuggestMode {
         if (mode === 'watchlist' || mode === 'critic') return 'watchlist';
@@ -313,7 +325,7 @@ export class SmartSuggestService {
             userPrefs,
         };
 
-        smartSuggestContextCache.set(userId, ctx, 90 * 1000);
+        smartSuggestContextCache.set(userId, ctx, SMART_SUGGEST_CONTEXT_TTL_MS);
         return ctx;
     }
 
@@ -840,6 +852,135 @@ export class SmartSuggestService {
         return [...rankedFresh, ...rankedRemainder].slice(0, targetCount);
     }
 
+    private async getGlobalFastFallback(limit: number): Promise<SmartSuggestItem[]> {
+        if (globalSmartSuggestFallbackCache && globalSmartSuggestFallbackCache.expiresAt > Date.now()) {
+            return globalSmartSuggestFallbackCache.items.slice(0, limit);
+        }
+
+        try {
+            const fetchFallback = Promise.all([
+                tmdbService.getTrending('all', 'week').catch(() => ({ results: [] })),
+                tmdbService.getTopRated('movie', 1).catch(() => ({ results: [] })),
+            ]);
+            const race = await Promise.race([
+                fetchFallback,
+                new Promise<'TIMEOUT'>((resolve) => setTimeout(() => resolve('TIMEOUT'), 400)),
+            ]);
+            if (race === 'TIMEOUT') {
+                fetchFallback.catch(() => {});
+                return globalSmartSuggestFallbackCache?.items.slice(0, limit) || [];
+            }
+            const [trendingRes, topMoviesRes] = race;
+
+            const seen = new Set<number>();
+            const items: SmartSuggestItem[] = [];
+            for (const rawItem of [...(trendingRes?.results || []), ...(topMoviesRes?.results || [])]) {
+                const raw = rawItem as any;
+                const tmdbId = Number(raw?.id);
+                if (!tmdbId || seen.has(tmdbId)) continue;
+                seen.add(tmdbId);
+                const mediaType: 'movie' | 'tv' = raw?.media_type === 'tv' ? 'tv' : 'movie';
+                const title = raw?.title || raw?.name || raw?.original_title || raw?.original_name;
+                if (!title) continue;
+                const genreIds: number[] = Array.isArray(raw?.genre_ids)
+                    ? raw.genre_ids.map(Number).filter((id: number) => Number.isFinite(id))
+                    : [];
+
+                items.push({
+                    tmdbId,
+                    title,
+                    mediaType,
+                    posterPath: raw?.poster_path || null,
+                    backdropPath: raw?.backdrop_path || null,
+                    overview: raw?.overview || null,
+                    releaseDate: raw?.release_date || raw?.first_air_date || null,
+                    voteAverage: Number(raw?.vote_average) || 0,
+                    voteCount: Number(raw?.vote_count) || 0,
+                    score: Number(raw?.vote_average) || 7.0,
+                    badges: [{ type: 'network_buzz', label: 'Trending Now' }],
+                    genreNames: genreIds.map((id) => TMDB_GENRES[id]).filter(Boolean).slice(0, 3),
+                });
+            }
+
+            if (items.length > 0) {
+                globalSmartSuggestFallbackCache = {
+                    items,
+                    expiresAt: Date.now() + GLOBAL_FALLBACK_TTL_MS,
+                };
+            }
+            return items.slice(0, limit);
+        } catch {
+            return globalSmartSuggestFallbackCache?.items.slice(0, limit) || [];
+        }
+    }
+
+    private async buildSmartSuggestions(
+        userId: string,
+        mode: SmartSuggestMode,
+        limit: number,
+        excludeSet: Set<number>,
+        seed: number,
+        opts: SmartSuggestOptions
+    ): Promise<SmartSuggestResponse> {
+        const ctx = await this.getUserContext(userId);
+        const { preferredGenreIds, preferredLanguages, topRatedEntries, lastWatchedEntry } =
+            this.extractPreferenceProfile(ctx, opts.languages, opts.genres);
+
+        // Extract genres from top-rated watch history anchor (fast, cached in TMDb)
+        const historyGenreIds = new Set<number>();
+        let lastWatchedGenre: string | null = null;
+        if (lastWatchedEntry) {
+            const anchorDetails = await this.fetchTmdbDetailsSafe(
+                lastWatchedEntry.tmdbId,
+                lastWatchedEntry.type === 'TV_SHOW' ? 'tv' : 'movie'
+            );
+            if (anchorDetails?.genres) {
+                for (const g of anchorDetails.genres) {
+                    historyGenreIds.add(Number(g.id));
+                }
+                lastWatchedGenre = anchorDetails.genres[0]?.name || null;
+            }
+        }
+
+        let candidateMap: Map<number, CandidateData>;
+        if (mode === 'social') {
+            candidateMap = await this.gatherSocialCandidates(ctx, preferredGenreIds, preferredLanguages, seed);
+        } else if (mode === 'watchlist') {
+            candidateMap = await this.gatherWatchlistCandidates(ctx, preferredGenreIds, seed);
+        } else {
+            candidateMap = await this.gatherExploreCandidates(
+                ctx,
+                preferredGenreIds,
+                preferredLanguages,
+                topRatedEntries,
+                seed
+            );
+        }
+
+        // Final strict safety filter: NEVER return anything already watched or currently watching
+        const safeCandidates = Array.from(candidateMap.values()).filter(
+            (c) => !ctx.watchedOrWatchingIds.has(c.tmdbId)
+        );
+
+        const items = this.scoreAndRank(
+            safeCandidates,
+            mode,
+            preferredGenreIds,
+            preferredLanguages,
+            historyGenreIds,
+            excludeSet,
+            limit,
+            seed
+        );
+
+        return {
+            mode,
+            items,
+            lastWatchedTitle: lastWatchedEntry?.title || null,
+            lastWatchedGenre,
+        };
+    }
+
     async getSmartSuggestions(
         userId: string,
         modeOrOptions: SmartSuggestMode | 'critic' | SmartSuggestOptions = 'social',
@@ -866,69 +1007,48 @@ export class SmartSuggestService {
         const seed = opts.seed && Number.isFinite(opts.seed) ? opts.seed : Math.floor(Date.now() / 1000);
 
         try {
-            const ctx = await this.getUserContext(userId);
-            const { preferredGenreIds, preferredLanguages, topRatedEntries, lastWatchedEntry } =
-                this.extractPreferenceProfile(ctx, opts.languages, opts.genres);
+            let buildPromise = isStandardQuery ? inFlightSmartSuggestBuilds.get(cacheKey) : undefined;
+            if (!buildPromise) {
+                buildPromise = this.buildSmartSuggestions(userId, mode, limit, excludeSet, seed, opts)
+                    .then((response) => {
+                        if (isStandardQuery && response.items.length > 0) {
+                            smartSuggestResultCache.set(cacheKey, response, SMART_SUGGEST_RESULT_TTL_MS);
+                        }
+                        return response;
+                    })
+                    .finally(() => {
+                        if (isStandardQuery) {
+                            inFlightSmartSuggestBuilds.delete(cacheKey);
+                        }
+                    });
 
-            // Extract genres from top-rated watch history anchor (fast, cached in TMDb)
-            const historyGenreIds = new Set<number>();
-            let lastWatchedGenre: string | null = null;
-            if (lastWatchedEntry) {
-                const anchorDetails = await this.fetchTmdbDetailsSafe(
-                    lastWatchedEntry.tmdbId,
-                    lastWatchedEntry.type === 'TV_SHOW' ? 'tv' : 'movie'
-                );
-                if (anchorDetails?.genres) {
-                    for (const g of anchorDetails.genres) {
-                        historyGenreIds.add(Number(g.id));
-                    }
-                    lastWatchedGenre = anchorDetails.genres[0]?.name || null;
+                if (isStandardQuery) {
+                    inFlightSmartSuggestBuilds.set(cacheKey, buildPromise);
                 }
             }
 
-            let candidateMap: Map<number, CandidateData>;
-            if (mode === 'social') {
-                candidateMap = await this.gatherSocialCandidates(ctx, preferredGenreIds, preferredLanguages, seed);
-            } else if (mode === 'watchlist') {
-                candidateMap = await this.gatherWatchlistCandidates(ctx, preferredGenreIds, seed);
-            } else {
-                candidateMap = await this.gatherExploreCandidates(
-                    ctx,
-                    preferredGenreIds,
-                    preferredLanguages,
-                    topRatedEntries,
-                    seed
+            // For standard initial loads, enforce a fast response budget so cold TMDb calls
+            // never block app startup; the full personalized build warms the cache in background.
+            if (isStandardQuery) {
+                const timeoutPromise = new Promise<'TIMEOUT'>((resolve) =>
+                    setTimeout(() => resolve('TIMEOUT'), SMART_SUGGEST_TIMEOUT_MS)
                 );
+                const raceResult = await Promise.race([buildPromise, timeoutPromise]);
+                if (raceResult !== 'TIMEOUT') {
+                    return raceResult;
+                }
+
+                buildPromise.catch(() => {});
+                const fallbackItems = await this.getGlobalFastFallback(limit);
+                return {
+                    mode,
+                    items: fallbackItems,
+                    lastWatchedTitle: null,
+                    lastWatchedGenre: null,
+                };
             }
 
-            // Final strict safety filter: NEVER return anything already watched or currently watching
-            const safeCandidates = Array.from(candidateMap.values()).filter(
-                (c) => !ctx.watchedOrWatchingIds.has(c.tmdbId)
-            );
-
-            const items = this.scoreAndRank(
-                safeCandidates,
-                mode,
-                preferredGenreIds,
-                preferredLanguages,
-                historyGenreIds,
-                excludeSet,
-                limit,
-                seed
-            );
-
-            const response: SmartSuggestResponse = {
-                mode,
-                items,
-                lastWatchedTitle: lastWatchedEntry?.title || null,
-                lastWatchedGenre,
-            };
-
-            if (isStandardQuery && items.length > 0) {
-                smartSuggestResultCache.set(cacheKey, response, 60 * 1000);
-            }
-
-            return response;
+            return await buildPromise;
         } catch (error) {
             console.error('[SmartSuggest] Engine Error:', error);
             return {
