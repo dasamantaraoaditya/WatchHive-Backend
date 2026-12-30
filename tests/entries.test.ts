@@ -484,6 +484,35 @@ describe('loggedAt auto-timestamp, unspecifiedDate, and sort options', () => {
         }
     });
 
+    it('accepts suggestedByUserId=any, valid UUID, and invalid UUID safely on GET /api/v1/entries', async () => {
+        (db.where as jest.Mock)
+            .mockImplementationOnce(() => db)
+            .mockImplementationOnce(() => Promise.resolve([{ total: 0 }]));
+
+        const anyRes = await request(app)
+            .get('/api/v1/entries?suggestedByUserId=any')
+            .set('Authorization', authHeader);
+        expect(anyRes.status).toBe(200);
+
+        (db.where as jest.Mock)
+            .mockImplementationOnce(() => db)
+            .mockImplementationOnce(() => Promise.resolve([{ total: 0 }]));
+
+        const uuidRes = await request(app)
+            .get('/api/v1/entries?suggestedByUserId=11111111-1111-4111-8111-111111111111')
+            .set('Authorization', authHeader);
+        expect(uuidRes.status).toBe(200);
+
+        (db.where as jest.Mock)
+            .mockImplementationOnce(() => db)
+            .mockImplementationOnce(() => Promise.resolve([{ total: 0 }]));
+
+        const invalidRes = await request(app)
+            .get('/api/v1/entries?suggestedByUserId=not-a-uuid')
+            .set('Authorization', authHeader);
+        expect(invalidRes.status).toBe(200);
+    });
+
     afterAll(async () => {
         if (process.versions.bun) {
             const { mock } = await import('bun:test');

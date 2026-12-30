@@ -124,6 +124,63 @@ router.get('/shows/:tmdbId/progress', authMiddleware, async (req: Request, res: 
 
 /**
  * @openapi
+ * /api/v1/shows/{tmdbId}/progress:
+ *   patch:
+ *     tags: [Episodes]
+ *     summary: Save or clear playback timestamp ("where I left off") for an episode of a show
+ *     security:
+ *       - bearerAuth: []
+ */
+router.patch('/shows/:tmdbId/progress', authMiddleware, async (req: Request, res: Response): Promise<void> => {
+    try {
+        const userId = (req as any).user?.userId || (req as any).user?.id;
+        const tmdbId = parseInt(req.params.tmdbId, 10);
+        const {
+            seasonNumber,
+            episodeNumber,
+            progressSeconds,
+            totalRuntimeSeconds,
+            title,
+            posterPath,
+            backdropPath,
+        } = req.body;
+
+        if (isNaN(tmdbId)) {
+            res.status(400).json({ error: 'Valid tmdbId is required' });
+            return;
+        }
+        if (progressSeconds !== null && progressSeconds !== undefined) {
+            const num = Number(progressSeconds);
+            if (!Number.isFinite(num) || num < 0 || num > 86400) {
+                res.status(400).json({ error: 'progressSeconds must be between 0 and 86400' });
+                return;
+            }
+        }
+
+        const progress = await episodeTrackingService.saveEpisodeBookmark({
+            userId,
+            tmdbId,
+            seasonNumber: seasonNumber !== undefined && seasonNumber !== null ? Number(seasonNumber) : null,
+            episodeNumber: episodeNumber !== undefined && episodeNumber !== null ? Number(episodeNumber) : null,
+            progressSeconds: progressSeconds === null || progressSeconds === undefined ? null : Number(progressSeconds),
+            totalRuntimeSeconds: totalRuntimeSeconds !== undefined && totalRuntimeSeconds !== null ? Number(totalRuntimeSeconds) : null,
+            title,
+            posterPath,
+            backdropPath,
+        });
+
+        res.json({
+            success: true,
+            progress,
+        });
+    } catch (error: any) {
+        console.error('Error updating episode bookmark progress:', error);
+        res.status(500).json({ error: error.message || 'Failed to save episode progress' });
+    }
+});
+
+/**
+ * @openapi
  * /api/v1/users/me/continue-watching:
  *   get:
  *     tags: [Episodes]

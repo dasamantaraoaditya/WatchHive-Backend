@@ -117,6 +117,8 @@ const validateEntry = [
     body('currentSeason').optional({ nullable: true }).isInt({ min: 0 }).withMessage('currentSeason must be a positive integer'),
     body('seasons').optional({ nullable: true }).isArray().withMessage('seasons must be an array of integers'),
     body('currentEpisode').optional({ nullable: true }).isInt({ min: 0 }).withMessage('currentEpisode must be a positive integer'),
+    body('progressSeconds').optional({ nullable: true }).isInt({ min: 0, max: 86400 }).withMessage('progressSeconds must be between 0 and 86400'),
+    body('totalRuntimeSeconds').optional({ nullable: true }).isInt({ min: 60, max: 86400 }).withMessage('totalRuntimeSeconds must be between 60 and 86400'),
     body('watchBuddyIds').optional({ nullable: true }).isArray().withMessage('watchBuddyIds must be an array of user IDs'),
 ];
 
@@ -217,6 +219,8 @@ router.post(
                 currentSeason,
                 seasons,
                 currentEpisode,
+                progressSeconds,
+                totalRuntimeSeconds,
                 watchBuddyIds,
             } = req.body;
 
@@ -262,6 +266,7 @@ router.post(
             let resolvedTitle: string = title ? title.trim() : '';
             let tmdbPoster: string | null = null;
             let tmdbBackdrop: string | null = null;
+            let tmdbRuntimeSeconds: number | null = null;
 
             if (tmdbId) {
                 try {
@@ -273,12 +278,20 @@ router.post(
                         tmdbTitle = details?.title || (details as any)?.original_title || null;
                         tmdbPoster = details?.poster_path || null;
                         tmdbBackdrop = details?.backdrop_path || null;
+                        const rt = (details as any)?.runtime;
+                        if (typeof rt === 'number' && rt > 0) {
+                            tmdbRuntimeSeconds = Math.round(rt * 60);
+                        }
                     } else if (type === 'TV_SHOW') {
                         const details = await tmdbService.getTVShowDetails(tmdbId);
                         genres = details?.genres ? details.genres.map(g => g.name) : [];
                         tmdbTitle = (details as any)?.name || (details as any)?.original_name || null;
                         tmdbPoster = details?.poster_path || null;
                         tmdbBackdrop = details?.backdrop_path || null;
+                        const epRt = Array.isArray((details as any)?.episode_run_time) ? (details as any).episode_run_time[0] : null;
+                        if (typeof epRt === 'number' && epRt > 0) {
+                            tmdbRuntimeSeconds = Math.round(epRt * 60);
+                        }
                     }
                     // Merge and deduplicate
                     entryTags = Array.from(new Set([...entryTags, ...genres]));
@@ -397,6 +410,12 @@ router.post(
                             currentSeason: resolvedCurrentSeason !== null ? resolvedCurrentSeason : targetExisting.currentSeason,
                             seasons: resolvedSeasons !== null ? resolvedSeasons : targetExisting.seasons,
                             currentEpisode: resolvedCurrentEpisode !== null ? resolvedCurrentEpisode : targetExisting.currentEpisode,
+                            progressSeconds: finalIsWatching
+                                ? (progressSeconds !== undefined ? (progressSeconds !== null ? Number(progressSeconds) : null) : targetExisting.progressSeconds)
+                                : null,
+                            totalRuntimeSeconds: totalRuntimeSeconds !== undefined
+                                ? (totalRuntimeSeconds !== null ? Number(totalRuntimeSeconds) : null)
+                                : (tmdbRuntimeSeconds ?? targetExisting.totalRuntimeSeconds),
                             loggedAt: resolvedLoggedAt,
                             updatedAt: now,
                         })
@@ -449,6 +468,8 @@ router.post(
                     currentSeason: resolvedCurrentSeason,
                     seasons: resolvedSeasons,
                     currentEpisode: resolvedCurrentEpisode,
+                    progressSeconds: isWatching && progressSeconds !== undefined && progressSeconds !== null ? Number(progressSeconds) : null,
+                    totalRuntimeSeconds: totalRuntimeSeconds !== undefined && totalRuntimeSeconds !== null ? Number(totalRuntimeSeconds) : tmdbRuntimeSeconds,
                     loggedAt: now,
                 }).returning();
                 targetEntryId = newEntry.id;
@@ -666,6 +687,8 @@ router.get('/', optionalAuthMiddleware, async (req: Request, res: Response): Pro
             userId: queryUserId,
             tmdbId: queryTmdbId,
             watchedWithUserId: queryWatchedWithUserId,
+            suggestedByUserId: querySuggestedByUserId,
+            suggestedOnly: querySuggestedOnly,
         } = req.query;
 
         if (!queryUserId && !currentUserId) {
@@ -766,6 +789,47 @@ router.get('/', optionalAuthMiddleware, async (req: Request, res: Response): Pro
                         AND ${entryWatchBuddies.userId} = ${trimmedBuddyId}
                     )`
                 );
+            }
+        }
+        const rawSuggestedBy = typeof querySuggestedByUserId === 'string' ? querySuggestedByUserId.trim() : '';
+        const isSuggestedOnly = String(querySuggestedOnly || '').toLowerCase() === 'true' || rawSuggestedBy.toLowerCase() === 'any';
+        const SUGGESTOR_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        const isOwnEntriesScope = !queryUserId || targetUserId === currentUserId;
+        if (isSuggestedOnly) {
+            if (isOwnEntriesScope) {
+                conditions.push(
+                    or(
+                        sql`${entries.suggestedByUserId} IS NOT NULL`,
+                        sql`EXISTS (
+                            SELECT 1 FROM ${suggestions}
+                            WHERE ${suggestions.toUserId} = ${targetUserId}
+                            AND ${suggestions.tmdbId} = ${entries.tmdbId}
+                        )`
+                    )
+                );
+            } else {
+                conditions.push(sql`${entries.suggestedByUserId} IS NOT NULL`);
+            }
+        } else if (rawSuggestedBy) {
+            if (!SUGGESTOR_UUID_REGEX.test(rawSuggestedBy)) {
+                conditions.push(sql`1 = 0`);
+            } else if (isOwnEntriesScope) {
+                conditions.push(
+                    or(
+                        eq(entries.suggestedByUserId, rawSuggestedBy),
+                        and(
+                            sql`${entries.suggestedByUserId} IS NULL`,
+                            sql`EXISTS (
+                                SELECT 1 FROM ${suggestions}
+                                WHERE ${suggestions.toUserId} = ${targetUserId}
+                                AND ${suggestions.fromUserId} = ${rawSuggestedBy}
+                                AND ${suggestions.tmdbId} = ${entries.tmdbId}
+                            )`
+                        )
+                    )
+                );
+            } else {
+                conditions.push(eq(entries.suggestedByUserId, rawSuggestedBy));
             }
         }
         if (search) {
@@ -879,18 +943,56 @@ router.get('/', optionalAuthMiddleware, async (req: Request, res: Response): Pro
             }
         }
 
-        // Map Drizzle result to Prisma-like structure for frontend compatibility
-        const formattedEntries = (entriesList as any[]).map(e => ({
-            ...e,
-            rating: e.rating ? parseFloat(e.rating) : null,
-            user: e.user ? formatUserWithAvatar(e.user) : e.user,
-            suggestedByUser: e.suggestedByUser && e.suggestedByUser.id ? formatUserWithAvatar(e.suggestedByUser) : null,
-            watchBuddies: watchBuddiesMap[e.id] || [],
-            _count: {
-                likes: e.likesCount,
-                comments: e.commentsCount
+        // Hydrate suggestedByUser from received suggestions when viewing own entries and entry.suggestedByUserId wasn't stored
+        const fallbackSuggestionMap = new Map<number, { id: string; username: string; displayName: string | null; profilePictureUrl: string | null }>();
+        if (isOwnEntriesScope) {
+            const missingSuggestorTmdbs = Array.from(new Set(
+                (entriesList as any[])
+                    .filter(e => (!e.suggestedByUser || !e.suggestedByUser.id) && e.tmdbId)
+                    .map(e => Number(e.tmdbId))
+            ));
+            if (missingSuggestorTmdbs.length > 0) {
+                const matchedSuggestions = await db
+                    .select({
+                        tmdbId: suggestions.tmdbId,
+                        fromUser: {
+                            id: users.id,
+                            username: users.username,
+                            displayName: users.displayName,
+                            profilePictureUrl: users.profilePictureUrl,
+                        }
+                    })
+                    .from(suggestions)
+                    .innerJoin(users, eq(suggestions.fromUserId, users.id))
+                    .where(and(eq(suggestions.toUserId, targetUserId), inArray(suggestions.tmdbId, missingSuggestorTmdbs)))
+                    .orderBy(desc(suggestions.createdAt));
+
+                for (const row of matchedSuggestions) {
+                    if (!fallbackSuggestionMap.has(row.tmdbId) && row.fromUser?.id) {
+                        const formatted = formatUserWithAvatar(row.fromUser);
+                        if (formatted) fallbackSuggestionMap.set(row.tmdbId, formatted);
+                    }
+                }
             }
-        }));
+        }
+
+        // Map Drizzle result to Prisma-like structure for frontend compatibility
+        const formattedEntries = (entriesList as any[]).map(e => {
+            const directSuggestor = e.suggestedByUser && e.suggestedByUser.id ? formatUserWithAvatar(e.suggestedByUser) : null;
+            const resolvedSuggestor = directSuggestor || fallbackSuggestionMap.get(Number(e.tmdbId)) || null;
+            return {
+                ...e,
+                suggestedByUserId: e.suggestedByUserId || resolvedSuggestor?.id || null,
+                rating: e.rating ? parseFloat(e.rating) : null,
+                user: e.user ? formatUserWithAvatar(e.user) : e.user,
+                suggestedByUser: resolvedSuggestor,
+                watchBuddies: watchBuddiesMap[e.id] || [],
+                _count: {
+                    likes: e.likesCount,
+                    comments: e.commentsCount
+                }
+            };
+        });
 
         // Deduplicate entries for the same user & tmdbId if duplicate entries exist from past testing
         const deduplicatedEntries = formattedEntries.filter((e, _idx, arr) => {
@@ -1666,6 +1768,8 @@ router.put(
         body('currentSeason').optional({ nullable: true }).isInt({ min: 0 }).withMessage('currentSeason must be a positive integer'),
         body('seasons').optional({ nullable: true }).isArray().withMessage('seasons must be an array of integers'),
         body('currentEpisode').optional({ nullable: true }).isInt({ min: 0 }).withMessage('currentEpisode must be a positive integer'),
+        body('progressSeconds').optional({ nullable: true }).isInt({ min: 0, max: 86400 }).withMessage('progressSeconds must be between 0 and 86400'),
+        body('totalRuntimeSeconds').optional({ nullable: true }).isInt({ min: 60, max: 86400 }).withMessage('totalRuntimeSeconds must be between 60 and 86400'),
     ],
     async (req: Request, res: Response): Promise<any> => {
         try {
@@ -1786,13 +1890,23 @@ router.put(
                 'isRewatch', 'isWatching', 'startedAt', 'completedAt',
                 'watchLocation', 'suggestedByUserId', 'posterPath',
                 'backdropPath', 'postToFeed', 'currentSeason', 'seasons',
-                'currentEpisode', 'totalEpisodesWatched', 'totalEpisodesCount'
+                'currentEpisode', 'totalEpisodesWatched', 'totalEpisodesCount',
+                'progressSeconds', 'totalRuntimeSeconds'
             ];
             const cleanUpdateData: any = {};
             for (const col of allowedColumns) {
                 if (col in updateData) {
                     cleanUpdateData[col] = updateData[col];
                 }
+            }
+            if ('progressSeconds' in cleanUpdateData) {
+                cleanUpdateData.progressSeconds = cleanUpdateData.progressSeconds !== null ? Number(cleanUpdateData.progressSeconds) : null;
+            }
+            if ('totalRuntimeSeconds' in cleanUpdateData) {
+                cleanUpdateData.totalRuntimeSeconds = cleanUpdateData.totalRuntimeSeconds !== null ? Number(cleanUpdateData.totalRuntimeSeconds) : null;
+            }
+            if (transitionedFromWatching || cleanUpdateData.isWatching === false) {
+                cleanUpdateData.progressSeconds = null;
             }
             if (transitionedFromWatching) {
                 cleanUpdateData.loggedAt = now;
@@ -1933,6 +2047,95 @@ router.put(
         } catch (error) {
             console.error('Update entry error:', error);
             res.status(500).json({ error: 'Failed to update entry' });
+        }
+    }
+);
+
+/**
+ * @openapi
+ * /api/v1/entries/{id}/progress:
+ *   patch:
+ *     tags: [Entries]
+ *     summary: Save or clear playback timestamp ("where I left off") for an active watch entry
+ *     security:
+ *       - bearerAuth: []
+ */
+router.patch(
+    '/:id/progress',
+    authMiddleware,
+    param('id').isUUID().withMessage('Invalid entry ID'),
+    [
+        body('progressSeconds').optional({ nullable: true }).isInt({ min: 0, max: 86400 }).withMessage('progressSeconds must be between 0 and 86400'),
+        body('totalRuntimeSeconds').optional({ nullable: true }).isInt({ min: 60, max: 86400 }).withMessage('totalRuntimeSeconds must be between 60 and 86400'),
+        body('currentSeason').optional({ nullable: true }).isInt({ min: 0 }).withMessage('currentSeason must be a positive integer'),
+        body('currentEpisode').optional({ nullable: true }).isInt({ min: 0 }).withMessage('currentEpisode must be a positive integer'),
+    ],
+    async (req: Request, res: Response): Promise<any> => {
+        try {
+            const errors = validationResult(req);
+            if (!errors.isEmpty()) {
+                sendValidationErrors(res, errors);
+                return;
+            }
+
+            const { id } = req.params;
+            const userId = (req as any).user.userId;
+
+            const [existing] = await db
+                .select()
+                .from(entries)
+                .where(and(eq(entries.id, id), eq(entries.userId, userId)))
+                .limit(1);
+
+            if (!existing) {
+                res.status(404).json({ error: 'Entry not found' });
+                return;
+            }
+
+            const { progressSeconds, totalRuntimeSeconds, currentSeason, currentEpisode } = req.body;
+            const now = new Date();
+            const updatePatch: any = {
+                updatedAt: now,
+            };
+
+            if (progressSeconds !== undefined) {
+                updatePatch.progressSeconds = progressSeconds === null || Number(progressSeconds) <= 0 ? null : Math.round(Number(progressSeconds));
+            }
+            if (totalRuntimeSeconds !== undefined) {
+                updatePatch.totalRuntimeSeconds = totalRuntimeSeconds === null ? null : Math.round(Number(totalRuntimeSeconds));
+            }
+            if (currentSeason !== undefined) {
+                updatePatch.currentSeason = currentSeason === null ? null : Number(currentSeason);
+            }
+            if (currentEpisode !== undefined) {
+                updatePatch.currentEpisode = currentEpisode === null ? null : Number(currentEpisode);
+            }
+
+            const [updated] = await db
+                .update(entries)
+                .set(updatePatch)
+                .where(eq(entries.id, id))
+                .returning({
+                    id: entries.id,
+                    tmdbId: entries.tmdbId,
+                    title: entries.title,
+                    type: entries.type,
+                    isWatching: entries.isWatching,
+                    progressSeconds: entries.progressSeconds,
+                    totalRuntimeSeconds: entries.totalRuntimeSeconds,
+                    currentSeason: entries.currentSeason,
+                    currentEpisode: entries.currentEpisode,
+                    updatedAt: entries.updatedAt,
+                });
+
+            invalidateUserCaches(userId);
+            res.json({
+                message: 'Playback progress updated',
+                entry: updated,
+            });
+        } catch (error) {
+            console.error('Update entry progress error:', error);
+            res.status(500).json({ error: 'Failed to update playback progress' });
         }
     }
 );

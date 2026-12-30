@@ -1,10 +1,11 @@
 import { Router, Request, Response } from 'express';
 import { authMiddleware } from '../middleware/auth.middleware.js';
 import { db } from '../db/index.js';
-import { users, suggestions, follows } from '../db/schema.js';
-import { eq, and, or, desc } from 'drizzle-orm';
+import { users, suggestions, follows, entries, lists, listItems } from '../db/schema.js';
+import { eq, and, or, desc, inArray } from 'drizzle-orm';
 import notificationService from '../services/notification.service.js';
 import { formatUserWithAvatar } from '../utils/avatar.util.js';
+import { buildSuggestorsAggregate, formatAndSortSuggestors } from '../utils/suggestors.util.js';
 import { smartSuggestService } from '../services/smart-suggest.service.js';
 
 const router = Router();
@@ -311,6 +312,86 @@ router.get('/smart-suggest', authMiddleware, async (req: Request, res: Response)
     } catch (error) {
         console.error('[Suggestions] Error getting smart suggestions:', error);
         res.status(500).json({ error: 'Failed to generate smart suggestions' });
+    }
+});
+
+/**
+ * @openapi
+ * /api/v1/suggestions/suggestors:
+ *   get:
+ *     tags: [Suggestions]
+ *     summary: Get all users who have suggested titles to the current user across Entries, Watchlist, and Suggestions
+ */
+router.get('/suggestors', authMiddleware, async (req: Request, res: Response): Promise<void> => {
+    try {
+        const userId = req.user!.userId;
+
+        const [userEntries, userWatchlistItems, receivedSuggestions, followRelations] = await Promise.all([
+            db
+                .select({
+                    tmdbId: entries.tmdbId,
+                    isWatching: entries.isWatching,
+                    suggestedByUserId: entries.suggestedByUserId,
+                })
+                .from(entries)
+                .where(eq(entries.userId, userId)),
+            db
+                .select({
+                    tmdbId: listItems.tmdbId,
+                    suggestedByUserId: listItems.suggestedByUserId,
+                })
+                .from(listItems)
+                .innerJoin(lists, eq(listItems.listId, lists.id))
+                .where(and(eq(lists.userId, userId), or(eq(lists.type, 'WATCHLIST'), eq(lists.name, 'Watchlist')))),
+            db
+                .select({
+                    fromUserId: suggestions.fromUserId,
+                    tmdbId: suggestions.tmdbId,
+                })
+                .from(suggestions)
+                .where(eq(suggestions.toUserId, userId)),
+            db
+                .select({
+                    followerId: follows.followerId,
+                    followingId: follows.followingId,
+                })
+                .from(follows)
+                .where(or(eq(follows.followerId, userId), eq(follows.followingId, userId))),
+        ]);
+
+        const aggregate = buildSuggestorsAggregate({
+            userId,
+            userEntries,
+            userWatchlistItems,
+            receivedSuggestions,
+            followRelations,
+        });
+
+        if (aggregate.candidateIds.length === 0) {
+            res.json({ suggestors: [] });
+            return;
+        }
+
+        const suggestorUsers = await db
+            .select({
+                id: users.id,
+                username: users.username,
+                displayName: users.displayName,
+                profilePictureUrl: users.profilePictureUrl,
+            })
+            .from(users)
+            .where(inArray(users.id, aggregate.candidateIds));
+
+        const suggestors = formatAndSortSuggestors(
+            suggestorUsers,
+            aggregate,
+            formatUserWithAvatar
+        );
+
+        res.json({ suggestors });
+    } catch (error) {
+        console.error('Error fetching suggestors:', error);
+        res.status(500).json({ error: 'Failed to fetch suggestors' });
     }
 });
 
