@@ -72,6 +72,8 @@ try {
         ALTER TABLE "entries" ADD COLUMN IF NOT EXISTS "current_episode" integer;
         ALTER TABLE "entries" ADD COLUMN IF NOT EXISTS "total_episodes_watched" integer DEFAULT 0 NOT NULL;
         ALTER TABLE "entries" ADD COLUMN IF NOT EXISTS "total_episodes_count" integer;
+        ALTER TABLE "entries" ADD COLUMN IF NOT EXISTS "progress_seconds" integer;
+        ALTER TABLE "entries" ADD COLUMN IF NOT EXISTS "total_runtime_seconds" integer;
         ALTER TABLE "entries" ALTER COLUMN "watched_at" DROP NOT NULL;
         ALTER TABLE "entries" ADD COLUMN IF NOT EXISTS "logged_at" timestamp;
         UPDATE "entries"

@@ -45,6 +45,10 @@ export interface ShowProgressResponse {
     totalEpisodesWatched: number;
     totalEpisodesCount: number | null;
     progressPercentage: number;
+    pausedAtSeconds: number | null;
+    totalRuntimeSeconds: number | null;
+    pausedSeason: number | null;
+    pausedEpisode: number | null;
     watchedEpisodes: WatchedEpisodeRecord[];
     nextEpisodeUp: {
         seasonNumber: number;
@@ -53,6 +57,18 @@ export interface ShowProgressResponse {
         stillPath?: string;
         airDate?: string;
     } | null;
+}
+
+export interface SaveEpisodeBookmarkParams {
+    userId: string;
+    tmdbId: number;
+    seasonNumber?: number | null;
+    episodeNumber?: number | null;
+    progressSeconds: number | null;
+    totalRuntimeSeconds?: number | null;
+    title?: string;
+    posterPath?: string | null;
+    backdropPath?: string | null;
 }
 
 export interface ContinueWatchingItem {
@@ -66,6 +82,10 @@ export interface ContinueWatchingItem {
     totalEpisodesWatched: number;
     totalEpisodesCount: number | null;
     progressPercentage: number;
+    pausedAtSeconds: number | null;
+    totalRuntimeSeconds: number | null;
+    pausedSeason: number | null;
+    pausedEpisode: number | null;
     nextEpisodeUp: {
         seasonNumber: number;
         episodeNumber: number;
@@ -133,6 +153,7 @@ export class EpisodeTrackingService {
             rating: rating !== undefined ? Number(rating) : undefined,
             review,
             postToFeed: Boolean(postToFeed),
+            completedEpisode: isWatched ? { seasonNumber, episodeNumber } : undefined,
         });
 
         // Invalidate cached user stats and feeds
@@ -190,11 +211,94 @@ export class EpisodeTrackingService {
             }
         }
 
-        await this.syncShowEntryProgress(userId, tmdbId, tvDetails);
+        await this.syncShowEntryProgress(userId, tmdbId, tvDetails, {
+            clearProgress: true,
+        });
 
         // Invalidate cached user stats and feeds
         invalidateUserCaches(userId);
 
+        return this.getShowProgress(userId, tmdbId);
+    }
+
+    /**
+     * Save or clear playback pause timestamp ("where I left off") for a specific episode of a TV show
+     */
+    async saveEpisodeBookmark(params: SaveEpisodeBookmarkParams): Promise<ShowProgressResponse> {
+        const {
+            userId,
+            tmdbId,
+            seasonNumber,
+            episodeNumber,
+            progressSeconds,
+            totalRuntimeSeconds,
+            title,
+            posterPath,
+            backdropPath,
+        } = params;
+
+        const normalizedProgress = progressSeconds === null || Number(progressSeconds) <= 0
+            ? null
+            : Math.round(Number(progressSeconds));
+        const normalizedRuntime = totalRuntimeSeconds !== undefined && totalRuntimeSeconds !== null && Number(totalRuntimeSeconds) > 0
+            ? Math.round(Number(totalRuntimeSeconds))
+            : undefined;
+
+        const existingEntries = await db.select().from(entries)
+            .where(and(eq(entries.userId, userId), eq(entries.tmdbId, tmdbId)));
+
+        const activeWatching = existingEntries.find(e => e.isWatching);
+        const placeholder = existingEntries.find(e => !e.isWatching && e.rating === null && !e.review);
+        const target = activeWatching || placeholder;
+        const now = new Date();
+
+        if (target) {
+            await db.update(entries)
+                .set({
+                    isWatching: normalizedProgress !== null ? true : target.isWatching,
+                    progressSeconds: normalizedProgress,
+                    ...(normalizedRuntime !== undefined ? { totalRuntimeSeconds: normalizedRuntime } : {}),
+                    ...(seasonNumber !== undefined && seasonNumber !== null ? { currentSeason: Number(seasonNumber) } : {}),
+                    ...(episodeNumber !== undefined && episodeNumber !== null ? { currentEpisode: Number(episodeNumber) } : {}),
+                    updatedAt: now,
+                })
+                .where(eq(entries.id, target.id));
+        } else if (normalizedProgress !== null) {
+            let tvDetails: any = null;
+            if (!title || normalizedRuntime === undefined) {
+                try {
+                    tvDetails = await tmdbService.getTVShowDetails(tmdbId);
+                } catch {
+                    // Non-fatal
+                }
+            }
+            const resolvedTitle = title?.trim() || tvDetails?.name || 'TV Series';
+            const resolvedPoster = posterPath ?? tvDetails?.poster_path ?? null;
+            const resolvedBackdrop = backdropPath ?? tvDetails?.backdrop_path ?? null;
+            const epRt = Array.isArray(tvDetails?.episode_run_time) ? tvDetails.episode_run_time[0] : null;
+            const fallbackRuntime = typeof epRt === 'number' && epRt > 0 ? Math.round(epRt * 60) : null;
+
+            await db.insert(entries).values({
+                userId,
+                tmdbId,
+                title: resolvedTitle,
+                type: 'TV_SHOW',
+                isWatching: true,
+                startedAt: now,
+                loggedAt: now,
+                posterPath: resolvedPoster,
+                backdropPath: resolvedBackdrop,
+                currentSeason: seasonNumber ?? 1,
+                currentEpisode: episodeNumber ?? 1,
+                totalEpisodesWatched: 0,
+                totalEpisodesCount: tvDetails?.number_of_episodes || null,
+                progressSeconds: normalizedProgress,
+                totalRuntimeSeconds: normalizedRuntime ?? fallbackRuntime,
+                postToFeed: false,
+            });
+        }
+
+        invalidateUserCaches(userId);
         return this.getShowProgress(userId, tmdbId);
     }
 
@@ -205,7 +309,13 @@ export class EpisodeTrackingService {
         userId: string,
         tmdbId: number,
         cachedDetails?: any,
-        extra?: { rating?: number; review?: string; postToFeed?: boolean }
+        extra?: {
+            rating?: number;
+            review?: string;
+            postToFeed?: boolean;
+            completedEpisode?: { seasonNumber: number; episodeNumber: number };
+            clearProgress?: boolean;
+        }
     ) {
         // Query all watched episodes for this show
         const watched = await db.select().from(episodeWatches)
@@ -253,16 +363,24 @@ export class EpisodeTrackingService {
             const completionTime = isCompleted ? (targetEntry.completedAt || now) : null;
             const watchTime = isCompleted ? (targetEntry.completedAt || now) : (targetEntry.watchedAt || now);
             const transitionedToCompleted = Boolean(targetEntry.isWatching && isCompleted);
+            const shouldClearPausedTime =
+                isCompleted ||
+                extra?.clearProgress ||
+                (extra?.completedEpisode &&
+                    targetEntry.currentSeason === extra.completedEpisode.seasonNumber &&
+                    targetEntry.currentEpisode === extra.completedEpisode.episodeNumber);
+            const hasPausedProgress = !shouldClearPausedTime && targetEntry.progressSeconds !== null && targetEntry.progressSeconds > 0;
 
             await db.update(entries)
                 .set({
-                    currentSeason: latestSeason,
-                    currentEpisode: latestEpisode,
+                    currentSeason: hasPausedProgress && targetEntry.currentSeason !== null ? targetEntry.currentSeason : latestSeason,
+                    currentEpisode: hasPausedProgress && targetEntry.currentEpisode !== null ? targetEntry.currentEpisode : latestEpisode,
                     totalEpisodesWatched: totalWatched,
                     totalEpisodesCount: totalEpisodesCount ?? targetEntry.totalEpisodesCount,
-                    isWatching: !isCompleted && totalWatched > 0,
+                    isWatching: !isCompleted && (totalWatched > 0 || hasPausedProgress),
                     completedAt: completionTime,
                     watchedAt: watchTime,
+                    ...(shouldClearPausedTime ? { progressSeconds: null, totalRuntimeSeconds: null } : {}),
                     ...(transitionedToCompleted ? { loggedAt: now } : {}),
                     ...(extra?.rating !== undefined && extra.rating > 0 ? { rating: extra.rating.toString() } : {}),
                     ...(extra?.review !== undefined && extra.review.trim().length > 0 ? { review: extra.review.trim() } : {}),
@@ -306,9 +424,20 @@ export class EpisodeTrackingService {
             // Non-fatal
         }
 
-        const watched = await db.select().from(episodeWatches)
-            .where(and(eq(episodeWatches.userId, userId), eq(episodeWatches.tmdbId, tmdbId)))
-            .orderBy(asc(episodeWatches.seasonNumber), asc(episodeWatches.episodeNumber));
+        const [[activeEntry], watched] = await Promise.all([
+            db.select({
+                progressSeconds: entries.progressSeconds,
+                totalRuntimeSeconds: entries.totalRuntimeSeconds,
+                currentSeason: entries.currentSeason,
+                currentEpisode: entries.currentEpisode,
+            })
+                .from(entries)
+                .where(and(eq(entries.userId, userId), eq(entries.tmdbId, tmdbId), eq(entries.isWatching, true)))
+                .limit(1),
+            db.select().from(episodeWatches)
+                .where(and(eq(episodeWatches.userId, userId), eq(episodeWatches.tmdbId, tmdbId)))
+                .orderBy(asc(episodeWatches.seasonNumber), asc(episodeWatches.episodeNumber)),
+        ]);
 
         let currentSeason: number | null = null;
         let currentEpisode: number | null = null;
@@ -317,6 +446,9 @@ export class EpisodeTrackingService {
             const last = watched[watched.length - 1];
             currentSeason = last.seasonNumber;
             currentEpisode = last.episodeNumber;
+        } else if (activeEntry?.currentSeason != null && activeEntry?.currentEpisode != null) {
+            currentSeason = activeEntry.currentSeason;
+            currentEpisode = activeEntry.currentEpisode;
         }
 
         const totalEpisodesCount = tvDetails?.number_of_episodes || null;
@@ -370,6 +502,10 @@ export class EpisodeTrackingService {
             totalEpisodesWatched,
             totalEpisodesCount,
             progressPercentage,
+            pausedAtSeconds: activeEntry?.progressSeconds ?? null,
+            totalRuntimeSeconds: activeEntry?.totalRuntimeSeconds ?? null,
+            pausedSeason: activeEntry?.progressSeconds != null ? activeEntry.currentSeason ?? null : null,
+            pausedEpisode: activeEntry?.progressSeconds != null ? activeEntry.currentEpisode ?? null : null,
             watchedEpisodes: watched.map(w => ({
                 id: w.id,
                 seasonNumber: w.seasonNumber,
@@ -431,7 +567,16 @@ export class EpisodeTrackingService {
                     totalEpisodesWatched: progress.totalEpisodesWatched,
                     totalEpisodesCount: progress.totalEpisodesCount,
                     progressPercentage: progress.progressPercentage,
-                    nextEpisodeUp: progress.nextEpisodeUp,
+                    pausedAtSeconds: entry.progressSeconds ?? null,
+                    totalRuntimeSeconds: entry.totalRuntimeSeconds ?? null,
+                    pausedSeason: entry.progressSeconds != null ? entry.currentSeason ?? resolvedSeason : null,
+                    pausedEpisode: entry.progressSeconds != null ? entry.currentEpisode ?? resolvedEpisode : null,
+                    nextEpisodeUp: entry.progressSeconds != null && entry.currentSeason != null && entry.currentEpisode != null
+                        ? {
+                            seasonNumber: entry.currentSeason,
+                            episodeNumber: entry.currentEpisode,
+                          }
+                        : progress.nextEpisodeUp,
                     lastWatchedAt: entry.updatedAt,
                 });
             }

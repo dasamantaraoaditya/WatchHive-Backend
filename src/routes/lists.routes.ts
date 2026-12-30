@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../db/index.js';
 import { lists, listItems, entries, users, follows, suggestions } from '../db/schema.js';
-import { eq, and, desc, asc, or, sql } from 'drizzle-orm';
+import { eq, and, desc, asc, or, sql, inArray } from 'drizzle-orm';
 import { authMiddleware, optionalAuthMiddleware } from '../middleware/auth.middleware.js';
 import tmdbService from '../services/tmdb.service.js';
 import { formatUserWithAvatar } from '../utils/avatar.util.js';
@@ -152,10 +152,45 @@ router.get('/watchlist', authMiddleware, async (req: Request, res: Response): Pr
         }
 
         if (watchlist?.items) {
-            watchlist.items = watchlist.items.map((item: any) => ({
-                ...item,
-                suggestedByUser: item.suggestedByUser ? formatUserWithAvatar(item.suggestedByUser) : null,
-            }));
+            const missingTmdbs = Array.from(new Set(
+                watchlist.items
+                    .filter((item: any) => !item.suggestedByUser && item.tmdbId)
+                    .map((item: any) => Number(item.tmdbId))
+            ));
+            const fallbackMap = new Map<number, any>();
+            if (missingTmdbs.length > 0) {
+                const matchedSuggestions = await db
+                    .select({
+                        tmdbId: suggestions.tmdbId,
+                        fromUser: {
+                            id: users.id,
+                            username: users.username,
+                            displayName: users.displayName,
+                            profilePictureUrl: users.profilePictureUrl,
+                        }
+                    })
+                    .from(suggestions)
+                    .innerJoin(users, eq(suggestions.fromUserId, users.id))
+                    .where(and(eq(suggestions.toUserId, userId), inArray(suggestions.tmdbId, missingTmdbs)))
+                    .orderBy(desc(suggestions.createdAt));
+
+                for (const row of matchedSuggestions) {
+                    if (!fallbackMap.has(row.tmdbId) && row.fromUser?.id) {
+                        const formatted = formatUserWithAvatar(row.fromUser);
+                        if (formatted) fallbackMap.set(row.tmdbId, formatted);
+                    }
+                }
+            }
+
+            watchlist.items = watchlist.items.map((item: any) => {
+                const direct = item.suggestedByUser ? formatUserWithAvatar(item.suggestedByUser) : null;
+                const resolved = direct || fallbackMap.get(Number(item.tmdbId)) || null;
+                return {
+                    ...item,
+                    suggestedByUserId: item.suggestedByUserId || resolved?.id || null,
+                    suggestedByUser: resolved,
+                };
+            });
         }
 
         res.json(watchlist);

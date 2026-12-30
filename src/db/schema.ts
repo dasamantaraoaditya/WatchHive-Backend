@@ -95,6 +95,8 @@ export const entries = pgTable('entries', {
     currentEpisode: integer('current_episode'),
     totalEpisodesWatched: integer('total_episodes_watched').default(0).notNull(),
     totalEpisodesCount: integer('total_episodes_count'),
+    progressSeconds: integer('progress_seconds'),
+    totalRuntimeSeconds: integer('total_runtime_seconds'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
     loggedAt: timestamp('logged_at').defaultNow().notNull(),
