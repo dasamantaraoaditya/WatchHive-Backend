@@ -513,6 +513,50 @@ describe('loggedAt auto-timestamp, unspecifiedDate, and sort options', () => {
         expect(invalidRes.status).toBe(200);
     });
 
+    it('validates and updates playback progress via PATCH /api/v1/entries/:id/progress', async () => {
+        const unauthRes = await request(app)
+            .patch('/api/v1/entries/11111111-1111-4111-8111-111111111111/progress')
+            .send({ progressSeconds: 2400 });
+        expect(unauthRes.status).toBe(401);
+
+        const badIdRes = await request(app)
+            .patch('/api/v1/entries/not-a-uuid/progress')
+            .set('Authorization', authHeader)
+            .send({ progressSeconds: 2400 });
+        expect(badIdRes.status).toBe(400);
+
+        const outOfRangeRes = await request(app)
+            .patch('/api/v1/entries/11111111-1111-4111-8111-111111111111/progress')
+            .set('Authorization', authHeader)
+            .send({ progressSeconds: -10 });
+        expect(outOfRangeRes.status).toBe(400);
+
+        (db.limit as jest.Mock).mockResolvedValueOnce([{ id: '11111111-1111-4111-8111-111111111111', userId: 'test-user-id-1' }]);
+        (db.returning as jest.Mock).mockResolvedValueOnce([
+            {
+                id: '11111111-1111-4111-8111-111111111111',
+                tmdbId: 550,
+                title: 'Fight Club',
+                type: 'MOVIE',
+                isWatching: true,
+                progressSeconds: 2520,
+                totalRuntimeSeconds: 8340,
+                currentSeason: null,
+                currentEpisode: null,
+                updatedAt: new Date().toISOString(),
+            },
+        ]);
+
+        const okRes = await request(app)
+            .patch('/api/v1/entries/11111111-1111-4111-8111-111111111111/progress')
+            .set('Authorization', authHeader)
+            .send({ progressSeconds: 2520, totalRuntimeSeconds: 8340 });
+
+        expect(okRes.status).toBe(200);
+        expect(okRes.body.entry.progressSeconds).toBe(2520);
+        expect(okRes.body.entry.totalRuntimeSeconds).toBe(8340);
+    });
+
     afterAll(async () => {
         if (process.versions.bun) {
             const { mock } = await import('bun:test');
